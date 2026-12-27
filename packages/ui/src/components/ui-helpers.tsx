@@ -29,7 +29,18 @@ const SOURCE_KEYS: Readonly<Record<string, MagicMemoryLocaleKey>> = {
   dreamer: 'source.dreamer', dreamer_promoted: 'source.dreamer', agent: 'source.agent', tool: 'source.agent',
 }
 const HARNESS_KEYS: Readonly<Record<string, MagicMemoryLocaleKey>> = {
-  dsh: 'harness.dsh', agy: 'harness.agy', mcp: 'harness.mcp', cli: 'harness.cli', pi: 'harness.pi', unknown: 'harness.unknown',
+  dsh: 'harness.dsh',
+  agy: 'harness.agy',
+  pi: 'harness.pi',
+  'claude-code': 'harness.claude-code',
+  codex: 'harness.codex',
+  'gemini-cli': 'harness.gemini-cli',
+  opencode: 'harness.opencode',
+  cursor: 'harness.cursor',
+  hermes: 'harness.hermes',
+  mcp: 'harness.mcp',
+  cli: 'harness.cli',
+  unknown: 'harness.unknown',
 }
 const EPISODE_STATUS_KEYS: Readonly<Record<string, MagicMemoryLocaleKey>> = {
   active: 'episode.status.active', cooling: 'episode.status.cooling', historic: 'episode.status.historic', resolved: 'episode.status.resolved',
@@ -99,7 +110,10 @@ const REVISION_OP_KEYS: Readonly<Record<string, MagicMemoryLocaleKey>> = {
 export const getCategoryLabel = (t: TranslateFn, category: MemoryCategory): string => t(`cat.${category}` as MagicMemoryLocaleKey)
 export const getVerificationLabel = (t: TranslateFn, state: string): string => (VERIFY_KEYS[state] ? t(VERIFY_KEYS[state]) : state)
 export const getSourceKindLabel = (t: TranslateFn, kind: string): string => (SOURCE_KEYS[kind] ? t(SOURCE_KEYS[kind]) : kind)
-export const getHarnessLabel = (t: TranslateFn, h: HarnessId | string): string => (HARNESS_KEYS[h] ? t(HARNESS_KEYS[h]) : String(h).toUpperCase())
+export const getHarnessLabel = (t: TranslateFn, h: HarnessId | string): string => {
+  const key = Object.prototype.hasOwnProperty.call(HARNESS_KEYS, h) ? HARNESS_KEYS[h] : undefined
+  return key ? t(key) : String(h).toUpperCase()
+}
 export const getEpisodeStatusLabel = (t: TranslateFn, s: EpisodeStatus | string): string => (EPISODE_STATUS_KEYS[s] ? t(EPISODE_STATUS_KEYS[s]) : s)
 export const getEpisodeTypeLabel = (t: TranslateFn, kind: string): string => {
   const key = EPISODE_TYPE_KEYS[kind.trim().toLowerCase()]

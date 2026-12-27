@@ -39,7 +39,31 @@ export const CATEGORY_PRIORITY: Readonly<Record<MemoryCategory, number>> = {
 export const GLOBAL_PROJECT_ID = '__global__'
 export const ALL_PROJECTS_SCOPE = '*'
 
-export type HarnessId = 'dsh' | 'agy' | 'pi' | 'mcp' | 'cli' | 'unknown'
+export const KNOWN_HARNESS_IDS = [
+  'dsh',
+  'agy',
+  'pi',
+  'claude-code',
+  'codex',
+  'gemini-cli',
+  'opencode',
+  'cursor',
+  'hermes',
+  'mcp',
+  'cli',
+  'unknown',
+] as const
+
+export type KnownHarnessId = (typeof KNOWN_HARNESS_IDS)[number]
+export type HarnessId = KnownHarnessId | (string & {})
+
+export const CUSTOM_HARNESS_ID_RE = /^[a-z][a-z0-9-]{0,31}$/
+
+export function normalizeHarnessId(value: unknown): HarnessId | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return CUSTOM_HARNESS_ID_RE.test(normalized) ? (normalized as HarnessId) : undefined
+}
 export type EpisodeStatus = 'active' | 'cooling' | 'historic' | 'resolved'
 export type MemoryScope = 'project' | 'global'
 export type MemoryStatus = 'active' | 'archived' | 'superseded'

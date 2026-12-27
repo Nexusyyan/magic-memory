@@ -5,6 +5,7 @@
  *    self-contained `dist/web-ui.html`.
  * 2. Bundles `src/index.ts` -> `dist/index.js` (ESM) and emits `dist/index.d.ts` via `tsc`.
  * 3. Bundles `src/cli/index.ts` -> executable `dist/cli.mjs` (`0755`).
+ * 4. Bundles `src/hooks/hook-claude.ts` -> zero-dependency executable `dist/hook-claude.mjs` (`0755`).
  */
 
 import { execFileSync } from 'node:child_process'
@@ -152,12 +153,38 @@ async function buildCli() {
   }
 }
 
+async function buildHookClaude() {
+  const hookOut = resolve(DIST, 'hook-claude.mjs')
+  await esbuild.build({
+    entryPoints: [resolve(PKG_ROOT, 'src/hooks/hook-claude.ts')],
+    outfile: hookOut,
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node24',
+    minify: true,
+    external: ['node:*'],
+    logLevel: 'info',
+  })
+
+  const content = readFileSync(hookOut, 'utf8')
+  if (!content.startsWith('#!')) {
+    writeFileSync(hookOut, `#!/usr/bin/env node\n${content}`, 'utf8')
+  }
+  if (process.platform !== 'win32') {
+    chmodSync(hookOut, 0o755)
+  }
+}
+
 async function main() {
   cleanDist()
   await buildWebUiHtml()
   await buildLibraryAndTypes()
   await buildCli()
-  console.log(`[build] Built ${pkg.name}@${pkg.version} -> dist/index.js, dist/index.d.ts, dist/cli.mjs, dist/web-ui.html`)
+  await buildHookClaude()
+  console.log(
+    `[build] Built ${pkg.name}@${pkg.version} -> dist/index.js, dist/index.d.ts, dist/cli.mjs, dist/hook-claude.mjs, dist/web-ui.html`,
+  )
 }
 
 main().catch(err => {

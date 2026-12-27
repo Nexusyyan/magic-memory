@@ -24,6 +24,13 @@ colors:
     danger: "#dc2626"
     harness_dsh: "#4176e6"
     harness_agy: "#8b5cf6"
+    harness_pi: "#be185d"
+    harness_claude_code: "#b24321"
+    harness_codex: "#157347"
+    harness_gemini_cli: "#0369a1"
+    harness_opencode: "#446e0d"
+    harness_cursor: "#334155"
+    harness_hermes: "#a21caf"
     harness_mcp: "#0d9488"
     harness_cli: "#d97706"
   dark:
@@ -47,6 +54,13 @@ colors:
     danger: "#f87171"
     harness_dsh: "#60a5fa"
     harness_agy: "#a78bfa"
+    harness_pi: "#f472b6"
+    harness_claude_code: "#f28b66"
+    harness_codex: "#34d399"
+    harness_gemini_cli: "#38bdf8"
+    harness_opencode: "#94d23a"
+    harness_cursor: "#cbd5e1"
+    harness_hermes: "#e879f9"
     harness_mcp: "#2dd4bf"
     harness_cli: "#fbbf24"
 typography:
@@ -144,12 +158,21 @@ Every semantic variable uses a strict 3-tier fallback cascade:
 
 ### Harness Provenance Accents
 
-Used exclusively on compact monospace provenance badges (`.dmm-harness-badge`):
+Used exclusively on compact monospace provenance badges (`.dmm-harness-badge`), rendered as tinted pills (`10%` background fill, `32%` tinted border, semantic token text) across Light and Dark themes on all three hosts. Unknown or custom harness IDs fall back to neutral muted surfaces (`--dmm-surface`, `--dmm-border`, `--dmm-fg-muted`) with uppercase labels.
 
-- **DSH**: `#4176e6` (light) / `#60a5fa` (dark)
-- **AGY**: `#8b5cf6` (light) / `#a78bfa` (dark)
-- **MCP**: `#0d9488` (light) / `#2dd4bf` (dark)
-- **CLI**: `#d97706` (light) / `#fbbf24` (dark)
+| Harness | Token | Light | Dark | Role |
+| :--- | :--- | :--- | :--- | :--- |
+| **DSH** (`dsh`) | `--dmm-h-dsh` | `#4176e6` | `#60a5fa` | DeepSeek Harness |
+| **AGY** (`agy`) | `--dmm-h-agy` | `#8b5cf6` | `#a78bfa` | Antigravity |
+| **Pi** (`pi`) | `--dmm-h-pi` | `#be185d` | `#f472b6` | Pi coding agent |
+| **Claude** (`claude-code`) | `--dmm-h-claude-code` | `#b24321` | `#f28b66` | Claude Code |
+| **Codex** (`codex`) | `--dmm-h-codex` | `#157347` | `#34d399` | OpenAI Codex |
+| **Gemini** (`gemini-cli`) | `--dmm-h-gemini-cli` | `#0369a1` | `#38bdf8` | Gemini CLI |
+| **OpenCode** (`opencode`) | `--dmm-h-opencode` | `#446e0d` | `#94d23a` | OpenCode |
+| **Cursor** (`cursor`) | `--dmm-h-cursor` | `#334155` | `#cbd5e1` | Cursor |
+| **Hermes** (`hermes`) | `--dmm-h-hermes` | `#a21caf` | `#e879f9` | Hermes Agent |
+| **MCP** (`mcp`) | `--dmm-h-mcp` | `#0d9488` | `#2dd4bf` | Generic MCP client |
+| **CLI** (`cli`) | `--dmm-h-cli` | `#d97706` | `#fbbf24` | Local CLI |
 
 ## Typography
 

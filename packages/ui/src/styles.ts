@@ -42,6 +42,13 @@ export const MAGIC_MEMORY_CSS = `
   --dmm-popover-shadow: 0 10px 28px rgba(15, 17, 21, 0.14), 0 2px 6px rgba(15, 17, 21, 0.06);
   --dmm-h-dsh: #4176e6;
   --dmm-h-agy: #8b5cf6;
+  --dmm-h-pi: #be185d;
+  --dmm-h-claude-code: #b24321;
+  --dmm-h-codex: #157347;
+  --dmm-h-gemini-cli: #0369a1;
+  --dmm-h-opencode: #446e0d;
+  --dmm-h-cursor: #334155;
+  --dmm-h-hermes: #a21caf;
   --dmm-h-mcp: #0d9488;
   --dmm-h-cli: #d97706;
   --dmm-font-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif);
@@ -90,6 +97,13 @@ export const MAGIC_MEMORY_CSS = `
   --dmm-popover-shadow: 0 14px 36px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
   --dmm-h-dsh: #60a5fa;
   --dmm-h-agy: #a78bfa;
+  --dmm-h-pi: #f472b6;
+  --dmm-h-claude-code: #f28b66;
+  --dmm-h-codex: #34d399;
+  --dmm-h-gemini-cli: #38bdf8;
+  --dmm-h-opencode: #94d23a;
+  --dmm-h-cursor: #cbd5e1;
+  --dmm-h-hermes: #e879f9;
   --dmm-h-mcp: #2dd4bf;
   --dmm-h-cli: #fbbf24;
   color-scheme: dark;
@@ -391,12 +405,32 @@ export const MAGIC_MEMORY_CSS = `
   display: inline-flex; align-items: center; font-family: var(--dmm-mono); font-size: 10px; font-weight: 600;
   letter-spacing: 0.04em; text-transform: uppercase; padding: 1px 6px; border-radius: 5px;
   border: 1px solid var(--dmm-border); background: var(--dmm-surface); color: var(--dmm-fg-muted); line-height: 1.5;
+  white-space: nowrap; flex-shrink: 0;
 }
 .dmm-harness-badge[data-harness="dsh"] { --dmm-h: var(--dmm-h-dsh); }
 .dmm-harness-badge[data-harness="agy"] { --dmm-h: var(--dmm-h-agy); }
+.dmm-harness-badge[data-harness="pi"] { --dmm-h: var(--dmm-h-pi); }
+.dmm-harness-badge[data-harness="claude-code"] { --dmm-h: var(--dmm-h-claude-code); }
+.dmm-harness-badge[data-harness="codex"] { --dmm-h: var(--dmm-h-codex); }
+.dmm-harness-badge[data-harness="gemini-cli"] { --dmm-h: var(--dmm-h-gemini-cli); }
+.dmm-harness-badge[data-harness="opencode"] { --dmm-h: var(--dmm-h-opencode); }
+.dmm-harness-badge[data-harness="cursor"] { --dmm-h: var(--dmm-h-cursor); }
+.dmm-harness-badge[data-harness="hermes"] { --dmm-h: var(--dmm-h-hermes); }
 .dmm-harness-badge[data-harness="mcp"] { --dmm-h: var(--dmm-h-mcp); }
 .dmm-harness-badge[data-harness="cli"] { --dmm-h: var(--dmm-h-cli); }
-.dmm-harness-badge:is([data-harness="dsh"], [data-harness="agy"], [data-harness="mcp"], [data-harness="cli"]) {
+.dmm-harness-badge:is(
+  [data-harness="dsh"],
+  [data-harness="agy"],
+  [data-harness="pi"],
+  [data-harness="claude-code"],
+  [data-harness="codex"],
+  [data-harness="gemini-cli"],
+  [data-harness="opencode"],
+  [data-harness="cursor"],
+  [data-harness="hermes"],
+  [data-harness="mcp"],
+  [data-harness="cli"]
+) {
   border-color: color-mix(in srgb, var(--dmm-h) 32%, transparent);
   background: color-mix(in srgb, var(--dmm-h) 10%, transparent);
   color: var(--dmm-h);

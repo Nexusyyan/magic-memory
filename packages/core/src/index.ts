@@ -41,3 +41,5 @@ export {
   type HookWorkspaceHint,
 } from './hooks/agy-project-context.js'
 export * from './hooks/agy-hook-handler.js'
+export * from './hooks/claude-transcript-parser.js'
+export * from './hooks/lifecycle-hook-handler.js'

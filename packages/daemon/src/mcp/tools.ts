@@ -25,6 +25,8 @@ import {
 } from '@magic-memory/core'
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
+import type { CallDaemonToolRequest, DaemonToolProxyCallResult } from '../client/daemon-client.js'
+import type { DaemonProxyToolName } from '../server/daemon-server.js'
 
 export const DEFAULT_MCP_SEARCH_MIN_SCORE = DEFAULT_SEARCH_MIN_SCORE
 export { resolveMcpMinScore }
@@ -35,6 +37,10 @@ export const MAGIC_MEMORY_MCP_INSTRUCTIONS = [
   'Mutating tools accept dry_run: true for side-effect-free preview; destructive bulk archive (>=5 items) and cross-project Dreamer runs require confirm: true.',
 ].join(' ')
 
+export interface McpToolProxy {
+  callTool(request: CallDaemonToolRequest, signal?: AbortSignal): Promise<DaemonToolProxyCallResult>
+}
+
 export interface RegisterMcpToolsOptions {
   readonly defaultCwd?: string
   readonly sourceHarness?: HarnessId
@@ -44,6 +50,7 @@ export interface RegisterMcpToolsOptions {
   readonly preferLatestProject?: boolean
   readonly formatMode?: 'json' | 'summary'
   readonly env?: NodeJS.ProcessEnv
+  readonly daemonProxy?: McpToolProxy
 }
 
 const MEMORY_CATEGORY_ENUM = z.enum(MEMORY_CATEGORIES)
@@ -77,6 +84,29 @@ export function registerMemoryMcpTools(
     preferLatestProject: options.preferLatestProject,
     env: options.env,
     auditSource: 'mcp',
+  }
+
+  const runTool = async (
+    tool: DaemonProxyToolName,
+    args: Record<string, unknown>,
+    localFallback: () => Promise<ToolExecutionResult>,
+    signal?: AbortSignal,
+  ): Promise<ToolExecutionResult> => {
+    if (options.daemonProxy) {
+      const proxied = await options.daemonProxy.callTool(
+        {
+          tool,
+          args,
+          sourceHarness: execOpts.sourceHarness,
+          defaultCwd: execOpts.defaultCwd,
+          fallbackHarnessSession: execOpts.fallbackHarnessSession,
+          preferLatestProject: execOpts.preferLatestProject,
+        },
+        signal,
+      )
+      if (proxied.proxied) return proxied.result
+    }
+    return localFallback()
   }
 
   // -- 1. ctx_memory -----------------------------------------------------------
@@ -137,7 +167,11 @@ export function registerMemoryMcpTools(
         ),
       },
     },
-    async (args, extra) => formatToolResponse(await executeCtxMemory(engine, args, execOpts, extra.signal), formatMode),
+    async (args, extra) =>
+      formatToolResponse(
+        await runTool('ctx_memory', args as Record<string, unknown>, () => executeCtxMemory(engine, args, execOpts, extra.signal), extra.signal),
+        formatMode,
+      ),
   )
 
   // -- 2. ctx_search -----------------------------------------------------------
@@ -184,7 +218,11 @@ export function registerMemoryMcpTools(
         ),
       },
     },
-    async (args, extra) => formatToolResponse(await executeCtxSearch(engine, args, execOpts, extra.signal), formatMode),
+    async (args, extra) =>
+      formatToolResponse(
+        await runTool('ctx_search', args as Record<string, unknown>, () => executeCtxSearch(engine, args, execOpts, extra.signal), extra.signal),
+        formatMode,
+      ),
   )
 
   // -- 3. ctx_bootstrap (optional; enabled for Daemon HTTP/Stdio MCP) ----------
@@ -207,7 +245,11 @@ export function registerMemoryMcpTools(
           session_id: z.string().optional(),
         },
       },
-      async args => formatToolResponse(await executeCtxBootstrap(engine, args, execOpts), formatMode),
+      async (args, extra) =>
+        formatToolResponse(
+          await runTool('ctx_bootstrap', args as Record<string, unknown>, () => executeCtxBootstrap(engine, args, execOpts), extra.signal),
+          formatMode,
+        ),
     )
   }
 
@@ -230,7 +272,11 @@ export function registerMemoryMcpTools(
         runDoctor: z.boolean().optional(),
       },
     },
-    async args => formatToolResponse(await executeCtxStatus(engine, args, execOpts), formatMode),
+    async (args, extra) =>
+      formatToolResponse(
+        await runTool('ctx_status', args as Record<string, unknown>, () => executeCtxStatus(engine, args, execOpts), extra.signal),
+        formatMode,
+      ),
   )
 
   // -- 5. ctx_extract ----------------------------------------------------------
@@ -254,7 +300,11 @@ export function registerMemoryMcpTools(
         dry_run: z.boolean().optional().describe('Preview pending queue counts without draining or invoking the LLM.'),
       },
     },
-    async (args, extra) => formatToolResponse(await executeCtxExtract(engine, args, execOpts, extra.signal), formatMode),
+    async (args, extra) =>
+      formatToolResponse(
+        await runTool('ctx_extract', args as Record<string, unknown>, () => executeCtxExtract(engine, args, execOpts, extra.signal), extra.signal),
+        formatMode,
+      ),
   )
 
   // -- 6. ctx_dream ------------------------------------------------------------
@@ -278,7 +328,11 @@ export function registerMemoryMcpTools(
         confirm: z.boolean().optional().describe('Explicit confirmation required when running Dreamer across all projects.'),
       },
     },
-    async (args, extra) => formatToolResponse(await executeCtxDream(engine, args, execOpts, extra.signal), formatMode),
+    async (args, extra) =>
+      formatToolResponse(
+        await runTool('ctx_dream', args as Record<string, unknown>, () => executeCtxDream(engine, args, execOpts, extra.signal), extra.signal),
+        formatMode,
+      ),
   )
 
   // -- 7. tail_logs ------------------------------------------------------------

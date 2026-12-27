@@ -46,6 +46,7 @@ import {
   executeCtxSearch,
   formatCliErrorEnvelope,
   formatCliSuccessEnvelope,
+  normalizeHarnessId,
   readRecentStructuredLogs,
   readSharedConfigFile,
   resolveEngineLogsDir,
@@ -61,6 +62,7 @@ import {
 } from '@magic-memory/core'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
+import { DaemonToolProxy } from '../client/daemon-client.js'
 import { MAGIC_MEMORY_MCP_INSTRUCTIONS, registerMemoryMcpTools } from '../mcp/tools.js'
 import {
   CORE_VERSION,
@@ -213,7 +215,11 @@ function resolveStagedLaunchdCliPath(sharedHome: string): string {
   return join(sharedHome, 'runtime', 'cli.mjs')
 }
 
-function stageLaunchdRuntime(sharedHome: string): { cliPath: string; webUiPath: string | null } {
+export function stageLaunchdRuntime(sharedHome: string): {
+  cliPath: string
+  webUiPath: string | null
+  hookClaudePath: string | null
+} {
   const sourceCli = resolveCurrentCliScriptPath()
   const sourceDir = dirname(sourceCli)
   const runtimeDir = join(sharedHome, 'runtime')
@@ -233,7 +239,16 @@ function stageLaunchdRuntime(sharedHome: string): { cliPath: string; webUiPath: 
     }
   }
 
-  return { cliPath: targetCli, webUiPath: targetWebUi }
+  let targetHookClaude: string | null = null
+  const sourceHookClaude = [join(sourceDir, 'hook-claude.mjs'), resolve(sourceDir, '../../dist/hook-claude.mjs')].find(existsSync)
+  if (sourceHookClaude) {
+    targetHookClaude = join(runtimeDir, 'hook-claude.mjs')
+    if (resolve(sourceHookClaude) !== resolve(targetHookClaude)) {
+      atomicCopyFile(sourceHookClaude, targetHookClaude, 0o755)
+    }
+  }
+
+  return { cliPath: targetCli, webUiPath: targetWebUi, hookClaudePath: targetHookClaude }
 }
 
 function isExecutableFile(filePath: string): boolean {
@@ -408,6 +423,7 @@ const CLI_PARSE_OPTIONS = {
   'output-dir': { type: 'string' },
   out: { type: 'string' },
   cwd: { type: 'string' },
+  harness: { type: 'string' },
   limit: { type: 'string' },
   lines: { type: 'string' },
   level: { type: 'string' },
@@ -530,8 +546,8 @@ function printHelp(writeOut: (s: string) => void): void {
       '  magic-memory doctor [--profile <dir>] [--repair] [--json]',
       '  magic-memory logs [--lines <n>] [--level trace|debug|info|warn|error] [--target <name>] [--profile <dir>] [--json]',
       '  magic-memory debug-bundle --out <path.zip> [--lines <n>] [--profile <dir>] [--json]',
-      '  magic-memory mcp [--print-config] [--profile <dir>] [--cwd <dir>] [--json]',
-      '  magic-memory mcp-stdio [--profile <dir>] [--db <path>] [--cwd <dir>]',
+      '  magic-memory mcp [--print-config] [--harness <id>] [--profile <dir>] [--cwd <dir>] [--json]',
+      '  magic-memory mcp-stdio [--harness <id>] [--profile <dir>] [--db <path>] [--cwd <dir>]',
       '  magic-memory memory list [--project <id>] [--scope project|global|all] [--status active|archived|superseded|all] [--category <cat>] [--limit <n>] [--json]',
       '  magic-memory memory get <id> [--json]',
       '  magic-memory memory write --content <text> [--category <cat>] [--scope project|global] [--project <id>] [--cwd <dir>] [--importance <n>] [--pinned] [--dry-run] [--json]',
@@ -738,11 +754,33 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
     }
 
     if (cmd === 'mcp' || cmd === 'mcp-stdio') {
+      const rawHarnessFlag = flags['harness']
+      let sourceHarness: HarnessId
+      let includeHarnessInConfig = false
+      if (rawHarnessFlag !== undefined) {
+        const normalized = normalizeHarnessId(rawHarnessFlag)
+        if (!normalized) {
+          return emitError(
+            'INVALID_ARGUMENT',
+            `Invalid harness ID "${String(rawHarnessFlag)}". Must match /^[a-z][a-z0-9-]{0,31}$/.`,
+            'Example: magic-memory mcp --harness claude-code',
+            2,
+          )
+        }
+        sourceHarness = normalized
+        includeHarnessInConfig = true
+      } else {
+        const envHarness = normalizeHarnessId(cliEnv['MAGIC_MEMORY_HARNESS'])
+        sourceHarness = envHarness ?? 'mcp'
+        includeHarnessInConfig = Boolean(envHarness && envHarness !== 'mcp')
+      }
+
       if (flagBool(flags, 'print-config')) {
         const cliScript = resolveCurrentCliScriptPath()
         const mcpArgs = [cliScript, 'mcp']
         if (profileFlag) mcpArgs.push('--profile', resolve(profileFlag))
         else if (dbFlag) mcpArgs.push('--db', resolve(dbFlag))
+        if (includeHarnessInConfig) mcpArgs.push('--harness', sourceHarness)
         const configSnippet = {
           mcpServers: {
             'magic-memory': {
@@ -756,17 +794,23 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
       }
 
       const sharedCfg = readSharedConfigFile(resolveSharedConfigPath(cliEnv))
-      const engine = new MemoryEngine({ ...sharedCfg, dbPath: effectiveDbPath }, { defaultHarness: 'mcp' })
+      const engine = new MemoryEngine({ ...sharedCfg, dbPath: effectiveDbPath }, { defaultHarness: sourceHarness })
+      const daemonProxy = new DaemonToolProxy({
+        targetDbPath: engine.storage.path,
+        env: cliEnv,
+        tokenPath: flagString(flags, 'token-file'),
+      })
       const mcpServer = new McpServer(
         { name: 'magic-memory-mcp', version: DAEMON_VERSION },
         { instructions: MAGIC_MEMORY_MCP_INSTRUCTIONS },
       )
       registerMemoryMcpTools(mcpServer, engine, {
         defaultCwd: flagString(flags, 'cwd') ?? process.cwd(),
-        sourceHarness: 'mcp',
+        sourceHarness,
         includeBootstrap: true,
         formatMode: 'json',
         env: cliEnv,
+        daemonProxy,
       })
       await mcpServer.connect(new StdioServerTransport())
 

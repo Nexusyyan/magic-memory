@@ -18,6 +18,7 @@ export {
   MAGIC_MEMORY_MCP_INSTRUCTIONS,
   registerMemoryMcpTools,
   resolveMcpMinScore,
+  type McpToolProxy,
   type RegisterMcpToolsOptions,
 } from './mcp/tools.js'
 
@@ -62,6 +63,8 @@ export {
 } from './server/hook-socket-server.js'
 
 export {
+  DaemonToolProxy,
+  callDaemonLifecycleHook,
   callDaemonRpc,
   callDaemonTool,
   isProcessAlive,
@@ -73,6 +76,8 @@ export {
   type DaemonHealthResponse,
   type DaemonProbeResult,
   type DaemonStateFile,
+  type DaemonToolProxyCallResult,
+  type DaemonToolProxyOptions,
   type ProbeLocalDaemonOptions,
 } from './client/daemon-client.js'
 
@@ -84,6 +89,7 @@ export {
   renderLaunchdPlist,
   resolveStableNodeBinary,
   runCli,
+  stageLaunchdRuntime,
   uninstallLaunchdAgent,
   type CliIo,
   type LaunchdInstallResult,

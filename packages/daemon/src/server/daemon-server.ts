@@ -27,7 +27,9 @@ import {
   executeCtxMemory,
   executeCtxSearch,
   executeCtxStatus,
+  handleLifecycleHookEvent,
   isPluginInstallRoot,
+  normalizeHarnessId,
   providerModelKey,
   resolveAgyBinary,
   resolveChatCompletionsEndpoint,
@@ -40,6 +42,10 @@ import {
   type CtxStatusInput,
   type CtxSearchInput,
   type HarnessId,
+  type LifecycleHighlightInput,
+  type LifecycleHookAction,
+  type LifecycleHookRequest,
+  type LifecycleHookResponse,
   type MemoryEngine,
   type QueueWorker,
   type RpcDispatchResolvers,
@@ -84,7 +90,8 @@ export const WEB_UI_CONTENT_SECURITY_POLICY = [
 const UI_SESSION_HMAC_CONTEXT = 'magic-memory-ui-session'
 const MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024 // 4 MiB
 const DEFAULT_BUILT_IN_ADAPTER_NAMES = new Set<string>(['default-composite', 'http-openai', 'agy-acp', 'composite'])
-const VALID_HARNESS_IDS = new Set<string>(['dsh', 'agy', 'pi', 'mcp', 'cli', 'unknown'])
+const VALID_LIFECYCLE_ACTIONS = new Set<LifecycleHookAction>(['baseline', 'recall', 'ingest_turn'])
+const VALID_LIFECYCLE_REASONS = new Set<'stop' | 'pre_compact' | 'manual'>(['stop', 'pre_compact', 'manual'])
 const VALID_PROXY_TOOL_NAMES = new Set<string>([
   'ctx_memory',
   'ctx_search',
@@ -401,7 +408,7 @@ function headerAsString(value: string | string[] | undefined): string | undefine
 }
 
 function parseHarnessId(value: unknown): HarnessId | undefined {
-  return typeof value === 'string' && VALID_HARNESS_IDS.has(value) ? (value as HarnessId) : undefined
+  return normalizeHarnessId(value)
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown, extraHeaders: Record<string, string> = {}): void {
@@ -863,6 +870,13 @@ export class DaemonServer {
       return
     }
 
+    if (pathname === '/api/magic-memory/hook/lifecycle') {
+      if (method !== 'POST') return sendApiError(res, 405, 'http/method-not-allowed', 'Method not allowed')
+      if (!this.isAuthorized(req, false, url)) return sendUnauthorized(res)
+      await this.handleLifecycleHookRequest(req, res)
+      return
+    }
+
     if (pathname === '/api/magic-memory') {
       if (method !== 'POST') return sendApiError(res, 405, 'http/method-not-allowed', 'Method not allowed')
       if (!this.isAuthorized(req, false, url)) return sendUnauthorized(res)
@@ -909,7 +923,7 @@ export class DaemonServer {
 
     if (pathname === '/mcp') {
       if (!this.isAuthorized(req, false, url)) return sendUnauthorized(res)
-      await this.handleMcpRequest(req, res, method)
+      await this.handleMcpRequest(req, res, method, url)
       return
     }
 
@@ -1016,6 +1030,141 @@ export class DaemonServer {
     }
   }
 
+  private async handleLifecycleHookRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const parsed = await readJsonBodyBounded(req)
+    if (!parsed.ok) return sendApiError(res, parsed.status, 'http/bad-request', parsed.message)
+
+    if (typeof parsed.value !== 'object' || parsed.value === null || Array.isArray(parsed.value)) {
+      return sendApiError(res, 400, 'magic-memory/invalid-args', 'Request body must be a JSON object')
+    }
+    const bodyObj = parsed.value as Record<string, unknown>
+
+    const rawAction = typeof bodyObj['action'] === 'string' ? bodyObj['action'].trim() : ''
+    if (!VALID_LIFECYCLE_ACTIONS.has(rawAction as LifecycleHookAction)) {
+      return sendApiError(
+        res,
+        400,
+        'magic-memory/invalid-args',
+        `Invalid lifecycle action "${rawAction}". Expected one of: baseline, recall, ingest_turn`,
+      )
+    }
+    const action = rawAction as LifecycleHookAction
+
+    const sessionId = typeof bodyObj['sessionId'] === 'string' ? bodyObj['sessionId'].trim() : ''
+    if (!sessionId) {
+      return sendApiError(res, 400, 'magic-memory/invalid-args', 'Lifecycle hook requires a non-empty string "sessionId"')
+    }
+
+    const sourceHarness = parseHarnessId(bodyObj['sourceHarness'])
+    if (!sourceHarness) {
+      return sendApiError(
+        res,
+        400,
+        'magic-memory/invalid-args',
+        'Lifecycle hook requires a valid "sourceHarness" matching /^[a-z][a-z0-9-]{0,31}$/',
+      )
+    }
+
+    const optionalString = (key: string, allowEmpty = false): string | undefined => {
+      const raw = bodyObj[key]
+      if (typeof raw !== 'string') return undefined
+      if (allowEmpty) return raw
+      const trimmed = raw.trim()
+      return trimmed.length > 0 ? trimmed : undefined
+    }
+
+    let highlights: LifecycleHighlightInput[] | undefined
+    if (bodyObj['highlights'] !== undefined) {
+      if (!Array.isArray(bodyObj['highlights'])) {
+        return sendApiError(res, 400, 'magic-memory/invalid-args', 'Lifecycle hook "highlights" must be an array')
+      }
+      highlights = []
+      for (const item of bodyObj['highlights']) {
+        if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+          return sendApiError(res, 400, 'magic-memory/invalid-args', 'Each lifecycle highlight must be a JSON object')
+        }
+        const h = item as Record<string, unknown>
+        const role = h['role']
+        const content = h['content']
+        const seq = h['seq']
+        if ((role !== 'user' && role !== 'assistant') || typeof content !== 'string') {
+          return sendApiError(
+            res,
+            400,
+            'magic-memory/invalid-args',
+            'Each lifecycle highlight requires role ("user" | "assistant") and string content',
+          )
+        }
+        if (seq !== undefined && (typeof seq !== 'number' || !Number.isInteger(seq) || seq < 0)) {
+          return sendApiError(
+            res,
+            400,
+            'magic-memory/invalid-args',
+            'Lifecycle highlight "seq" must be a non-negative integer when provided',
+          )
+        }
+        highlights.push(seq !== undefined ? { role, content, seq } : { role, content })
+      }
+    }
+
+    let reason: 'stop' | 'pre_compact' | 'manual' | undefined
+    if (bodyObj['reason'] !== undefined) {
+      const rawReason = typeof bodyObj['reason'] === 'string' ? bodyObj['reason'].trim() : ''
+      if (!VALID_LIFECYCLE_REASONS.has(rawReason as 'stop' | 'pre_compact' | 'manual')) {
+        return sendApiError(
+          res,
+          400,
+          'magic-memory/invalid-args',
+          `Invalid lifecycle reason "${rawReason}". Expected one of: stop, pre_compact, manual`,
+        )
+      }
+      reason = rawReason as 'stop' | 'pre_compact' | 'manual'
+    }
+
+    const rawMaxLatency = bodyObj['maxLatencyMs']
+    const maxLatencyMs =
+      typeof rawMaxLatency === 'number' && Number.isFinite(rawMaxLatency) && rawMaxLatency > 0
+        ? Math.floor(rawMaxLatency)
+        : undefined
+
+    const lifecycleReq: LifecycleHookRequest = {
+      action,
+      sourceHarness,
+      sessionId,
+      cwd: optionalString('cwd'),
+      projectId: optionalString('projectId'),
+      isSubagent: typeof bodyObj['isSubagent'] === 'boolean' ? bodyObj['isSubagent'] : undefined,
+      isReanchor: typeof bodyObj['isReanchor'] === 'boolean' ? bodyObj['isReanchor'] : undefined,
+      prompt: optionalString('prompt', true),
+      maxLatencyMs,
+      enableDecisionCache:
+        typeof bodyObj['enableDecisionCache'] === 'boolean' ? bodyObj['enableDecisionCache'] : undefined,
+      userPrompt: optionalString('userPrompt', true),
+      assistantResponse: optionalString('assistantResponse', true),
+      toolSummary: optionalString('toolSummary', true),
+      eventId: optionalString('eventId'),
+      highlights,
+      transcriptPath: optionalString('transcriptPath'),
+      lastAssistantMessage: optionalString('lastAssistantMessage', true),
+      reason,
+    }
+
+    const reqAbort = new AbortController()
+    const onClose = () => {
+      if (!res.writableEnded) reqAbort.abort(new Error('HTTP client disconnected'))
+    }
+    res.once('close', onClose)
+    try {
+      const result: LifecycleHookResponse = await handleLifecycleHookEvent(this.engine, lifecycleReq, {
+        env: this.env,
+        signal: reqAbort.signal,
+      })
+      sendJson(res, 200, { ok: true, result })
+    } finally {
+      res.off('close', onClose)
+    }
+  }
+
   private handleSseEventsRequest(req: IncomingMessage, res: ServerResponse): void {
     if (this.sseClients.size >= this.maxSseConnections) {
       sendApiError(
@@ -1104,7 +1253,7 @@ export class DaemonServer {
     heartbeatTimer.unref?.()
   }
 
-  private async handleMcpRequest(req: IncomingMessage, res: ServerResponse, method: string): Promise<void> {
+  private async handleMcpRequest(req: IncomingMessage, res: ServerResponse, method: string, url: URL): Promise<void> {
     if (method !== 'POST' && method !== 'GET' && method !== 'DELETE') {
       return sendRpcError(res, 405, -32000, 'Method not allowed')
     }
@@ -1150,13 +1299,17 @@ export class DaemonServer {
 
     await this.enforceMcpSessionCapacity()
 
+    const headerHarness = parseHarnessId(headerAsString(req.headers['x-magic-memory-harness']))
+    const queryHarness = parseHarnessId(url.searchParams.get('harness'))
+    const sourceHarness: HarnessId = headerHarness ?? queryHarness ?? 'mcp'
+
     const mcpServer = new McpServer(
       { name: 'magic-memory-daemon', version: DAEMON_VERSION },
       { instructions: MAGIC_MEMORY_MCP_INSTRUCTIONS },
     )
     registerMemoryMcpTools(mcpServer, this.engine, {
       defaultCwd: this.defaultCwd,
-      sourceHarness: 'mcp',
+      sourceHarness,
       includeBootstrap: true,
       formatMode: 'json',
       env: this.env,

@@ -3,16 +3,19 @@
  * for Route A single-writer hosts, CLI commands, and automated tests.
  */
 
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import {
   backupCorruptFile,
   normalizeCanonicalPath,
   type HarnessId,
+  type LifecycleHookRequest,
+  type LifecycleHookResponse,
   type RpcResponseEnvelope,
   type ToolExecutionResult,
   type TurnQueueStats,
 } from '@magic-memory/core'
 import {
+  isLoopbackHostHeader,
   resolveDaemonStatePath,
   resolveDaemonTokenPath,
   type DaemonProxyToolName,
@@ -21,6 +24,11 @@ import {
 const DEFAULT_PROBE_TIMEOUT_MS = 500
 const DEFAULT_RPC_TIMEOUT_MS = 15_000
 const DEFAULT_TOOL_TIMEOUT_MS = 30_000
+const DEFAULT_LIFECYCLE_TIMEOUT_MS = 5_000
+const DEFAULT_PROXY_PROBE_CACHE_TTL_MS = 10_000
+const DEFAULT_PROXY_OFFLINE_CACHE_TTL_MS = 5_000
+const DEFAULT_PROXY_TOOL_TIMEOUT_MS = 15_000
+const DEFAULT_PROXY_LONG_TOOL_TIMEOUT_MS = 120_000
 
 export interface DaemonStateFile {
   readonly pid: number
@@ -194,9 +202,13 @@ export async function probeLocalDaemon(options: ProbeLocalDaemonOptions = {}): P
   if (!explicitUrl) {
     if (!state) return { ok: false, reason: 'missing_daemon_state', state: null }
     if (!isProcessAlive(state.pid)) return { ok: false, reason: 'stale_pid', state }
+    if (!isLoopbackHostHeader(state.host)) return { ok: false, reason: 'non_loopback_host', state }
   }
 
-  const url = explicitUrl || `http://${state!.host}:${state!.port}`
+  const hostPart = state && state.host.includes(':') && !state.host.startsWith('[')
+    ? `[${state.host}]`
+    : state?.host
+  const url = explicitUrl || `http://${hostPart}:${state!.port}`
   const token = options.token?.trim() || readDaemonTokenIfPresent(options.tokenPath, env)
   const timeoutMs = Math.max(50, options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS)
 
@@ -295,4 +307,187 @@ export async function callDaemonTool(
     throw new Error(`Daemon tool "${request.tool}" failed: ${msg}`)
   }
   return body.result
+}
+
+/** Invoke the universal lifecycle hook endpoint (`POST /api/magic-memory/hook/lifecycle`). */
+export async function callDaemonLifecycleHook(
+  target: DaemonConnectionTarget,
+  request: LifecycleHookRequest,
+): Promise<LifecycleHookResponse> {
+  const fetchImpl = target.fetchImpl ?? globalThis.fetch
+  const baseUrl = target.url.trim().replace(/\/+$/, '')
+
+  const resp = await fetchImpl(`${baseUrl}/api/magic-memory/hook/lifecycle`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${target.token}`,
+    },
+    body: JSON.stringify(request),
+    signal: buildCombinedSignal(target.timeoutMs ?? DEFAULT_LIFECYCLE_TIMEOUT_MS, target.signal),
+  })
+
+  const body = (await resp.json().catch(() => null)) as
+    | { readonly ok?: boolean; readonly result?: LifecycleHookResponse; readonly error?: { readonly code?: string; readonly message?: string } }
+    | null
+
+  if (!resp.ok || !body || body.ok !== true || !body.result) {
+    const msg = body?.error?.message ?? `HTTP ${resp.status}`
+    throw new Error(`Daemon lifecycle hook "${request.action}" failed: ${msg}`)
+  }
+  return body.result
+}
+
+export interface DaemonToolProxyOptions {
+  readonly targetDbPath: string
+  readonly env?: NodeJS.ProcessEnv
+  readonly statePath?: string
+  readonly tokenPath?: string
+  readonly probeTimeoutMs?: number
+  readonly probeCacheTtlMs?: number
+  readonly toolTimeoutMs?: number
+  readonly longToolTimeoutMs?: number
+  readonly enabled?: boolean
+  readonly fetchImpl?: typeof fetch
+}
+
+export type DaemonToolProxyCallResult =
+  | { readonly proxied: true; readonly result: ToolExecutionResult }
+  | { readonly proxied: false; readonly reason: string }
+
+function readStateFileFingerprint(statePath: string): string {
+  try {
+    const st = statSync(statePath)
+    return `${st.mtimeMs}:${st.size}`
+  } catch {
+    return 'missing'
+  }
+}
+
+/**
+ * Route-A single-writer tool proxy client with `daemon.json` fingerprint caching
+ * and canonical DB path equality enforcement. Falls back cleanly when the local
+ * daemon is offline, unauthenticated, or bound to a different DB.
+ */
+export class DaemonToolProxy {
+  private readonly env: NodeJS.ProcessEnv
+  private readonly statePath: string
+  private readonly tokenPath?: string
+  private readonly targetDbPath: string
+  private readonly probeTimeoutMs: number
+  private readonly probeCacheTtlMs: number
+  private readonly toolTimeoutMs: number
+  private readonly longToolTimeoutMs: number
+  private readonly fetchImpl: typeof fetch
+  private readonly enabled: boolean
+  private cached: { readonly result: DaemonProbeResult; readonly expiresAt: number; readonly fingerprint: string } | null = null
+  private inflightProbe: Promise<DaemonProbeResult> | null = null
+
+  constructor(options: DaemonToolProxyOptions) {
+    this.env = options.env ?? process.env
+    this.statePath = options.statePath?.trim() || resolveDaemonStatePath(this.env)
+    this.tokenPath = options.tokenPath?.trim() || undefined
+    this.targetDbPath = options.targetDbPath.trim()
+    this.probeTimeoutMs = Math.max(50, options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS)
+    this.probeCacheTtlMs = Math.max(0, options.probeCacheTtlMs ?? DEFAULT_PROXY_PROBE_CACHE_TTL_MS)
+    this.toolTimeoutMs = Math.max(100, options.toolTimeoutMs ?? DEFAULT_PROXY_TOOL_TIMEOUT_MS)
+    this.longToolTimeoutMs = Math.max(this.toolTimeoutMs, options.longToolTimeoutMs ?? DEFAULT_PROXY_LONG_TOOL_TIMEOUT_MS)
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch
+    const envDisabled = this.env['MAGIC_MEMORY_DISABLE_DAEMON_PROXY']?.trim() === '1'
+    this.enabled =
+      options.enabled !== false
+      && !envDisabled
+      && this.targetDbPath.length > 0
+      && this.targetDbPath !== ':memory:'
+  }
+
+  get isEnabled(): boolean {
+    return this.enabled
+  }
+
+  invalidate(): void {
+    this.cached = null
+  }
+
+  async probe(forceRefresh = false): Promise<DaemonProbeResult> {
+    if (!this.enabled) {
+      return { ok: false, reason: 'proxy_disabled' }
+    }
+    const fingerprint = readStateFileFingerprint(this.statePath)
+    const now = Date.now()
+    if (
+      !forceRefresh
+      && this.probeCacheTtlMs > 0
+      && this.cached
+      && this.cached.fingerprint === fingerprint
+      && now < this.cached.expiresAt
+    ) {
+      return this.cached.result
+    }
+    if (this.inflightProbe) return this.inflightProbe
+
+    const run = probeLocalDaemon({
+      env: this.env,
+      statePath: this.statePath,
+      tokenPath: this.tokenPath,
+      expectedDbPath: this.targetDbPath,
+      timeoutMs: this.probeTimeoutMs,
+      fetchImpl: this.fetchImpl,
+    }).then(result => {
+      const ttl = result.ok && result.dbMatches
+        ? this.probeCacheTtlMs
+        : Math.min(this.probeCacheTtlMs, DEFAULT_PROXY_OFFLINE_CACHE_TTL_MS)
+      this.cached = {
+        result,
+        expiresAt: Date.now() + ttl,
+        fingerprint: readStateFileFingerprint(this.statePath),
+      }
+      return result
+    }).finally(() => {
+      this.inflightProbe = null
+    })
+
+    this.inflightProbe = run
+    return run
+  }
+
+  async callTool(request: CallDaemonToolRequest, signal?: AbortSignal): Promise<DaemonToolProxyCallResult> {
+    if (!this.enabled) {
+      return { proxied: false, reason: 'proxy_disabled' }
+    }
+    const probe = await this.probe()
+    if (!probe.ok) {
+      return { proxied: false, reason: probe.reason }
+    }
+    if (!probe.token || !probe.health.dbPath) {
+      return { proxied: false, reason: 'unauthenticated_daemon_health' }
+    }
+    if (!probe.dbMatches) {
+      return { proxied: false, reason: 'db_mismatch' }
+    }
+
+    const timeoutMs = request.tool === 'ctx_extract' || request.tool === 'ctx_dream'
+      ? this.longToolTimeoutMs
+      : this.toolTimeoutMs
+    try {
+      const result = await callDaemonTool(
+        {
+          url: probe.url,
+          token: probe.token,
+          timeoutMs,
+          fetchImpl: this.fetchImpl,
+          signal,
+        },
+        request,
+      )
+      return { proxied: true, result }
+    } catch (err: unknown) {
+      if (signal?.aborted) throw err
+      this.invalidate()
+      return {
+        proxied: false,
+        reason: err instanceof Error ? err.message : String(err),
+      }
+    }
+  }
 }
