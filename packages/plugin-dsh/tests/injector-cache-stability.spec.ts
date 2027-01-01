@@ -118,6 +118,7 @@ describe('Context Injector: KV-cache stability, Re-Anchor, Tail Auto-Search, Con
       content: 'Always use strict TypeScript with noUncheckedIndexedAccess enabled.',
       importance: 95,
       pinned: true,
+      sourceKind: 'user',
     }).memory
     service.writeMemory({
       projectId: resolved.projectId,
@@ -125,6 +126,7 @@ describe('Context Injector: KV-cache stability, Re-Anchor, Tail Auto-Search, Con
       scope: 'global',
       content: 'User prefers concise Chinese technical explanations.',
       importance: 85,
+      sourceKind: 'user',
     })
 
     const fake = createFakeAgent('sess-cache-1', cwd)
@@ -185,6 +187,7 @@ describe('Context Injector: KV-cache stability, Re-Anchor, Tail Auto-Search, Con
       category: 'CONSTRAINTS',
       content: 'Never run migrations outside a WAL backup window.',
       importance: 85,
+      sourceKind: 'user',
     }).memory
     requestBaselineReanchor('sess-cache-1')
     const dec4 = await fake.runStep(ctx, 4, 'Continue with next step.')
@@ -227,6 +230,7 @@ describe('Context Injector: KV-cache stability, Re-Anchor, Tail Auto-Search, Con
       scope: 'global',
       content: 'Prefer pnpm for workspace tasks.',
       importance: 85,
+      sourceKind: 'user',
     })
     const fake1 = createFakeAgent('sess-container-empty', containerDir)
     const decEmpty = await fake1.runStep(ctx, 1, 'Check workspace status.')
@@ -240,6 +244,7 @@ describe('Context Injector: KV-cache stability, Re-Anchor, Tail Auto-Search, Con
       content: 'Shared tool workspace scripts must stay POSIX-compatible.',
       importance: 90,
       pinned: true,
+      sourceKind: 'user',
     })
     const fake2 = createFakeAgent('sess-container-active', containerDir)
     const decActive = await fake2.runStep(ctx, 1, 'Check workspace rules.')
@@ -267,6 +272,7 @@ describe('Context Injector: KV-cache stability, Re-Anchor, Tail Auto-Search, Con
           category: 'PROJECT_RULES',
           content: 'Subagent test rule.',
           importance: 90,
+          sourceKind: 'user',
         })
 
         const sub = createFakeAgent(`sub-${key}-${mode}`, cwd, 'subagent')

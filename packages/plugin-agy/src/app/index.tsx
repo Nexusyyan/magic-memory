@@ -39,6 +39,7 @@ function normalizePanelTab(raw: string | undefined): PanelTabKey | undefined {
   if (!raw) return undefined
   const lower = raw.trim().toLowerCase()
   if (lower === 'memories' || lower === 'episodes' || lower === 'ops' || lower === 'settings') return lower
+  if (lower === 'review') return 'review' as unknown as PanelTabKey
   if (lower === 'dreamer' || lower === 'telemetry') return 'ops'
   return undefined
 }

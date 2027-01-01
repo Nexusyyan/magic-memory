@@ -69,6 +69,12 @@ const DAEMON_PROXIED_RPC_OPS: ReadonlySet<string> = new Set<string>([
   'memories.revert',
   'memories.unmerge',
   'memories.resolveConflict',
+  'review.approve',
+  'review.demote',
+  'review.reject',
+  'review.acceptProposal',
+  'review.dismissProposal',
+  'review.suppressionsRemove',
   'extract.now',
   'dreamer.run',
   'snapshots.create',
@@ -1141,7 +1147,7 @@ export function createMagicMemoryMcpServer(options: CreateMcpServerOptions = {})
     {
       title: 'Magic Memory',
       description:
-        'Open the interactive Magic Memory MCP App dashboard in the side pane or global sidebar to inspect and manage memories, episodes, Dreamer tasks, turn queue, WAL snapshots, and settings.',
+        'Open the interactive 5-tab Magic Memory MCP App dashboard in the side pane or global sidebar to inspect and manage memories, human review inbox & baseline preview, episodes, Dreamer tasks, turn queue, WAL snapshots, and settings.',
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -1152,7 +1158,7 @@ export function createMagicMemoryMcpServer(options: CreateMcpServerOptions = {})
         project_id: z.string().optional(),
         cwd: z.string().optional(),
         session_id: z.string().optional(),
-        tab: z.enum(['memories', 'episodes', 'ops', 'dreamer', 'telemetry', 'settings']).optional(),
+        tab: z.enum(['memories', 'review', 'episodes', 'ops', 'dreamer', 'telemetry', 'settings']).optional(),
         view: z.enum(['sidebar', 'page']).optional(),
       },
       _meta: {
@@ -1172,7 +1178,10 @@ export function createMagicMemoryMcpServer(options: CreateMcpServerOptions = {})
           createIfMissing: false,
         })
         const overview = engine.getOverview(projectId, sessionId)
-        const summary = `Opened Magic Memory for ${displayName} (${overview.activeMemoryCount} project memories, ${overview.globalProfileCount} global profile items, ${overview.episodeCount} episodes).`
+        const reviewNote = overview.pendingReviewCount > 0
+          ? `, ${overview.pendingReviewCount} pending review`
+          : ''
+        const summary = `Opened Magic Memory for ${displayName} (${overview.activeMemoryCount} project memories, ${overview.globalProfileCount} global profile items, ${overview.episodeCount} episodes${reviewNote}).`
         const data = {
           projectId,
           projectName: displayName,
@@ -1181,6 +1190,8 @@ export function createMagicMemoryMcpServer(options: CreateMcpServerOptions = {})
           ...(args?.view ? { view: args.view } : {}),
           activeMemoryCount: overview.activeMemoryCount,
           globalProfileCount: overview.globalProfileCount,
+          pendingReviewCount: overview.pendingReviewCount,
+          proposalCount: overview.proposalCount,
           episodeCount: overview.episodeCount,
           pendingQueueCount: overview.queueStats?.pending ?? 0,
         }
@@ -1282,7 +1293,7 @@ export function createMagicMemoryMcpServer(options: CreateMcpServerOptions = {})
     MAGIC_MEMORY_APP_URI,
     {
       title: 'Magic Memory Dashboard',
-      description: 'Single-file self-contained MCP App HTML console for Magic Memory (Memories, Episodes, Ops, Settings).',
+      description: 'Single-file self-contained MCP App HTML console for Magic Memory (Memories, Review, Episodes, Ops, Settings).',
       mimeType: MCP_APP_MIME_TYPE,
       _meta: { ui: { prefersBorder: false } },
     },

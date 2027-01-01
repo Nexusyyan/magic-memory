@@ -241,6 +241,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
       content: 'Never run git push --force on release branches.',
       importance: 95,
       pinned: true,
+      sourceKind: 'user',
       sourceHarness: 'dsh',
     })
     await seed.updateSettings({
@@ -663,6 +664,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
       content: 'Production rule that subagents must not be flooded with.',
       importance: 95,
       pinned: true,
+      sourceKind: 'user',
     })
     seed.dispose()
 
@@ -828,6 +830,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
       content: 'Global user preference stays visible.',
       importance: 95,
       pinned: true,
+      sourceKind: 'user',
     })
     // Archived container memory (0 active project memories) must still keep container behavior
     const archivedMem = seed.writeMemory({
@@ -973,6 +976,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
       content: 'Always store SDXL checkpoints under models/checkpoints with safetensors format.',
       importance: 95,
       pinned: true,
+      sourceKind: 'user',
     })
     seed.writeMemory({
       projectId: toolProj.projectId,
@@ -1105,6 +1109,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
       content: 'Global preference: answer in Simplified Chinese and keep source code ASCII.',
       importance: 95,
       pinned: true,
+      sourceKind: 'user',
     })
     seed.writeMemory({
       projectId: repoProj.projectId,
@@ -1112,6 +1117,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
       content: 'Unrelated repo rule about nebula-catalyst-token deployment.',
       importance: 95,
       pinned: true,
+      sourceKind: 'user',
     })
     await seed.updateSettings({
       autoSearch: {
@@ -1458,6 +1464,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
       content: 'Always verify compaction re-anchor rules before deploying.',
       importance: 95,
       pinned: true,
+      sourceKind: 'user',
     })
 
     // 1. Memory matching dense 11-char CJK question (raw len 11 < 13, effective len 15 >= 13)
@@ -1475,6 +1482,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
       category: 'CONFIG_VALUES',
       content: 'Zephyr ledger checkpoint uses crc32c validation with daily rotation.',
       importance: 75,
+      sourceKind: 'user',
       sourceSessionId: 'conv-phase-b-1',
     }).memory
     const preCompactOtherMem = seed.writeMemory({
@@ -1482,6 +1490,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
       category: 'CONFIG_VALUES',
       content: 'Zephyr ledger checkpoint uses crc32c validation with weekly rotation.',
       importance: 75,
+      sourceKind: 'user',
       sourceSessionId: 'conv-other-sess',
     }).memory
 
@@ -1686,6 +1695,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
       category: 'PROJECT_RULES',
       content: 'Always use WASM SIMD pre-normalized slabs for vector ranking.',
       importance: 92,
+      sourceKind: 'user',
       sourceHarness: 'agy',
     })
     engine.writeMemory({
@@ -1693,6 +1703,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
       category: 'CONFIG_VALUES',
       content: 'Cobalt telemetry sink runs on loopback port 19888 with zstd framing.',
       importance: 86,
+      sourceKind: 'user',
       sourceHarness: 'agy',
     })
 
@@ -1833,6 +1844,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
         category: 'PROJECT_RULES',
         content: 'ISOLATED_OTHER_DB_RULE_MARKER',
         importance: 95,
+        sourceKind: 'user',
         sourceHarness: 'agy',
       })
       otherEngine.dispose()

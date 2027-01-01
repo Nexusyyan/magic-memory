@@ -60,6 +60,14 @@ describe('Cordis Multi-Mode Integration (Full Web/Desktop vs Minimal Headless/AC
     expect(ctx.tools.schemas().map(s => s.name)).toEqual(
       expect.arrayContaining(['ctx_memory', 'ctx_search']),
     )
+    const memSchema = ctx.tools.schemas().find(s => s.name === 'ctx_memory')
+    expect(memSchema?.description).toContain('280')
+    expect(memSchema?.description).toContain('400')
+    const memSchemaProps = (memSchema?.parameters as { properties?: Record<string, { enum?: string[] }> })?.properties
+    expect(memSchemaProps?.['approval_state']?.enum).toEqual(['pending', 'approved', 'demoted'])
+    for (const forbidden of ['approve', 'demote', 'reject', 'acceptProposal', 'dismissProposal']) {
+      expect(memSchemaProps?.['action']?.enum ?? []).not.toContain(forbidden)
+    }
 
     // Execute real `ctx_memory` write -> `ctx_search` (with display_name fallback & min_score=0.34) -> cross-project mutation by id
     const memTool = ctx.tools.get('ctx_memory')!
@@ -495,6 +503,34 @@ describe('Cordis Multi-Mode Integration (Full Web/Desktop vs Minimal Headless/AC
       expect(overviewRes.ok).toBe(true)
       expect(proxiedOps).toHaveLength(1)
 
+      // Review read RPCs stay local; review mutations proxy through daemon single writer
+      const pendingMem = daemonEngine.writeMemory({
+        projectId: proj.projectId,
+        category: 'PROJECT_RULES',
+        content: 'Pending AI rule to approve through DSH RPC bridge.',
+        sourceKind: 'agent',
+      }).memory
+      const reviewListRes = await dispatchMagicMemoryRpc(
+        ctx,
+        service,
+        'review.list',
+        { bucket: 'pending' },
+        new AbortController().signal,
+      )
+      expect(reviewListRes.ok).toBe(true)
+      expect(proxiedOps).toHaveLength(1)
+
+      const reviewApproveRes = await dispatchMagicMemoryRpc(
+        ctx,
+        service,
+        'review.approve',
+        { ids: [pendingMem.id] },
+        new AbortController().signal,
+      )
+      expect(reviewApproveRes.ok).toBe(true)
+      expect(proxiedOps).toContainEqual({ op: 'review.approve', defaultHarness: 'dsh' })
+      expect(daemonEngine.getMemory(pendingMem.id)?.approvalState).toBe('approved')
+
       // Daemon stops -> next write RPC warns and falls back smoothly to local engine
       await closeDaemon()
       const fallbackRes = await dispatchMagicMemoryRpc(
@@ -505,7 +541,7 @@ describe('Cordis Multi-Mode Integration (Full Web/Desktop vs Minimal Headless/AC
         new AbortController().signal,
       )
       expect(fallbackRes.ok).toBe(true)
-      expect(service.listMemories({ projectId: proj.projectId })).toHaveLength(2)
+      expect(service.listMemories({ projectId: proj.projectId })).toHaveLength(3)
       expect(warnSpy).toHaveBeenCalledWith(
         expect.stringContaining('daemon proxy unavailable'),
         'memories.create',

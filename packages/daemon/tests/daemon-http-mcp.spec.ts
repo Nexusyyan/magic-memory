@@ -613,8 +613,17 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
       ]),
     )
     expect(toolNames).not.toContain('ctx_note')
+    const ctxMemTool = toolsList.tools.find(t => t.name === 'ctx_memory')
+    expect(ctxMemTool?.description).toContain('280')
+    expect(ctxMemTool?.description).toContain('400')
+    const ctxMemProps = (ctxMemTool?.inputSchema as { properties?: Record<string, { enum?: string[] }> })?.properties
+    expect(ctxMemProps?.['approval_state']?.enum).toEqual(['pending', 'approved', 'demoted'])
+    const actionEnum = ctxMemProps?.['action']?.enum ?? []
+    for (const forbidden of ['approve', 'demote', 'reject', 'acceptProposal', 'dismissProposal']) {
+      expect(actionEnum).not.toContain(forbidden)
+    }
 
-    // 1. Write memory via MCP ctx_memory
+    // 1. Write memory via MCP ctx_memory (starts approvalState="pending")
     const writeRes = await client.callTool({
       name: 'ctx_memory',
       arguments: {
@@ -631,11 +640,24 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
       ok: boolean
       projectId: string
       action: string
-      memory: { id: number; sourceHarness: string; content: string }
+      approvalState: string
+      memory: { id: number; sourceHarness: string; approvalState: string; content: string }
     }
     expect(writeJson.ok).toBe(true)
     expect(writeJson.action).toBe('created')
+    expect(writeJson.approvalState).toBe('pending')
+    expect(writeJson.memory.approvalState).toBe('pending')
     expect(writeJson.memory.sourceHarness).toBe('mcp')
+
+    // Pending AI write is filterable via ctx_memory(action="list", approval_state="pending")
+    const pendingListRes = await client.callTool({
+      name: 'ctx_memory',
+      arguments: { action: 'list', cwd: dir, approval_state: 'pending' },
+    })
+    const pendingListJson = JSON.parse((pendingListRes.content as Array<{ text?: string }>)[0]?.text ?? '') as {
+      memories: Array<{ id: number; approvalState: string }>
+    }
+    expect(pendingListJson.memories.some(m => m.id === writeJson.memory.id && m.approvalState === 'pending')).toBe(true)
 
     // 2. Search via MCP ctx_search (excludes session by default, includes session when explicitly requested)
     engine.recordSessionHighlight(
@@ -698,7 +720,30 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     expect(sessionSearchJson.hits.length).toBeGreaterThan(0)
     expect(sessionSearchJson.hits.every(h => h.source === 'session')).toBe(true)
 
-    // 3. Bootstrap via MCP ctx_bootstrap
+    // 3. Bootstrap via MCP ctx_bootstrap excludes pending AI write until human-approved via Daemon RPC
+    const bootPendingRes = await client.callTool({
+      name: 'ctx_bootstrap',
+      arguments: {
+        cwd: dir,
+        session_id: 'mcp-session-pending',
+      },
+    })
+    const bootPendingJson = JSON.parse((bootPendingRes.content as Array<{ text?: string }>)[0]?.text ?? '') as {
+      ok: boolean
+      includedIds: number[]
+    }
+    expect(bootPendingJson.ok).toBe(true)
+    expect(bootPendingJson.includedIds).not.toContain(writeJson.memory.id)
+
+    // Approve via Daemon HTTP RPC review.approve (human-only path), then verify ctx_bootstrap includes it
+    const reviewApproveRes = await fetch(`${address.url}/api/magic-memory`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${server.token}` },
+      body: JSON.stringify({ op: 'review.approve', payload: { ids: [writeJson.memory.id] } }),
+    })
+    expect(reviewApproveRes.status).toBe(200)
+    expect(((await reviewApproveRes.json()) as { ok: boolean }).ok).toBe(true)
+
     const bootRes = await client.callTool({
       name: 'ctx_bootstrap',
       arguments: {
@@ -1586,6 +1631,7 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
       engine.writeMemory({ projectId: 'proj-shared', category: 'ARCHITECTURE', content: filler, importance: 55 })
     }
 
+    engine.approveMemories([m1], { actorKind: 'user', actorHarness: 'cli' })
     const baseRes = buildAndCommitBaseline(engine, {
       sessionId: 'sess-coord-1',
       projectId: 'proj-shared',

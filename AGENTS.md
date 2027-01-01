@@ -1,14 +1,14 @@
 # Magic Memory -- Repository Agent Guide
 
-Cross-agent, KV-cache-stable persistent memory monorepo (AGY plugin + DSH plugin + local `magic-memoryd` daemon + CLI + embedded 4-tab React Web/MCP App UI) backed by Node.js built-in `node:sqlite` (WAL + FTS5 schema v6, zero native Node addons).
+Cross-agent, KV-cache-stable persistent memory monorepo (AGY plugin + DSH plugin + local `magic-memoryd` daemon + CLI + embedded 5-tab React Web/MCP App UI) backed by Node.js built-in `node:sqlite` (WAL + FTS5 schema v7, zero native Node addons).
 
 ## Stack & Layout
 
 - **Stack**: TypeScript + Node.js (`>=24.9.0`, built-in `node:sqlite`) + `pnpm` 5-package workspace + React 18 + Vitest + esbuild + zero-dependency POSIX C / Windows Go native hook clients
 - **Key paths**:
-  - `packages/core/` -- `@magic-memory/core`: SQLite schema v6 engine, hybrid CJK + code FTS5/vector search, Gemini Decision 2 gate, Calm-Memory turn queue, WAL snapshots, 3-task Dreamer (`housekeep`, `curate`, `audit`), structured errors (`errors.ts`), daily rolling JSONL logs & audit trail (`logging.ts`)
-  - `packages/ui/` -- `@magic-memory/ui`: shared 4-tab React 18 dashboard (`Memories`, `Episodes`, `Ops`, `Settings`), 3-host Light/Dark CSS tokens (`src/styles.ts`), UTF-8 JSON locales (`src/locales/{en,zh-CN}.json`)
-  - `packages/daemon/` -- `@magic-memory/daemon`: unified `magic-memory` CLI (`dist/cli.mjs`), `magic-memoryd` HTTP + Streamable HTTP MCP + SSE + `HookSocketServer`, single-file Web UI (`dist/web-ui.html`), `doctor`/`status`/`logs`/`debug-bundle`
+  - `packages/core/` -- `@magic-memory/core`: SQLite schema v7 engine (human approval gate, non-destructive AI change proposals, semantic rejection suppression, 280/400 atomic length & anti-pollution policy), hybrid CJK + code FTS5/vector search, Gemini Decision 2 gate, Calm-Memory turn queue, WAL snapshots, 3-task Dreamer (`housekeep`, `curate`, `audit`), structured errors (`errors.ts`), daily rolling JSONL logs & audit trail (`logging.ts`)
+  - `packages/ui/` -- `@magic-memory/ui`: shared 5-tab React 18 dashboard (`Memories`, `Review`, `Episodes`, `Ops`, `Settings`), 3-host Light/Dark CSS tokens (`src/styles.ts`), UTF-8 JSON locales (`src/locales/{en,zh-CN}.json`)
+  - `packages/daemon/` -- `@magic-memory/daemon`: unified `magic-memory` CLI (`dist/cli.mjs`, incl. `review` subcommands), `magic-memoryd` HTTP + Streamable HTTP MCP + SSE + `HookSocketServer`, single-file Web UI (`dist/web-ui.html`), `doctor`/`status`/`logs`/`debug-bundle`
   - `packages/plugin-dsh/` -- `dsh-magic-memory`: npm-publishable DeepSeek Harness plugin (`dist/index.js`, `dist/client.js`, zero `workspace:*` runtime deps)
   - `packages/plugin-agy/` -- `@magic-memory/plugin-agy`: native Antigravity plugin (`plugin.json`, `hooks.json`, `mcp_config.json`, `dist/hook-agy.mjs`, `dist/mcp-agy.mjs`, `dist/mcp-app.html`, native `native/hook-agy-fast.c` & `native/hook-agy-fast-win.go`)
   - `DESIGN.md` -- Canonical embedded Web/MCP App UI design system and token specification
@@ -19,10 +19,12 @@ Cross-agent, KV-cache-stable persistent memory monorepo (AGY plugin + DSH plugin
 ## Agent Interfaces
 
 - **CLI**: `node packages/daemon/dist/cli.mjs <command> --json` (or `magic-memory <command> --json`) -> single stdout JSON envelope `{"ok":true,"data":...}` or `{"ok":false,"error":{"code","message","hint"}}`; exit codes: `0` success, `1` domain/runtime error, `2` usage/invalid argument error.
-  - Core memory commands: `memory list`, `memory get <id>`, `memory write --content ... [--dry-run]`, `memory archive <id> [--dry-run]`, `search <query>`.
+  - Core memory commands: `memory list [--approval pending|approved|demoted|all]`, `memory get <id>`, `memory write --content ... [--dry-run]` (human CLI writes start `approved`), `memory archive <id> [--dry-run]`, `search <query>`.
+  - Human review commands: `review list [--project <id>|*] [--bucket all|pending|proposals|issues] [--limit <n>]`, `review baseline [--project <id>|--cwd <dir>]`, `review approve|demote <id...> [--dry-run]`, `review reject <id...> [--reason <text>] [--dry-run]`, `review proposal accept|dismiss <id> [--dry-run]`, `review suppressions list|remove [<id>] [--project <id>|*]`.
   - Runtime & maintenance commands: `status`, `doctor [--repair]`, `logs --lines N`, `debug-bundle --out <zip>`, `daemon start|status|stop|install-launchd|uninstall-launchd`, `queue status|drain|requeue`, `snapshot create|list|restore`, `project list|merge`, `dream status|run`.
 - **MCP**: `magic-memory mcp` (stdio; `mcp-stdio` kept as alias) and `POST /mcp` (Streamable HTTP on `127.0.0.1:19456` with Bearer auth). Print client config: `magic-memory mcp --print-config`.
-  - Tools: `ctx_memory`, `ctx_search`, `ctx_bootstrap`, `ctx_status`, `ctx_extract`, `ctx_dream`, `tail_logs` (plus AGY MCP App `open_magic_memory`, `magic_memory_rpc`).
+  - Tools: `ctx_memory` (supports `approval_state` on `list`; never exposes human-only self-approval actions), `ctx_search`, `ctx_bootstrap`, `ctx_status`, `ctx_extract`, `ctx_dream`, `tail_logs` (plus AGY MCP App `open_magic_memory`, `magic_memory_rpc`).
+  - Memory quality gates: `<= 280` chars (`USER_PROFILE`/`PROJECT_RULES`/`CONSTRAINTS`/`NAMING`) / `<= 400` chars (`ARCHITECTURE`/`CONFIG_VALUES`), zero `(1)(2)(3)` bundling, and strict blocking of secrets, personal aesthetics, prompt styles, LoRA ratios, ephemeral batch logs, and retired/removed component tombstones.
   - All tools carry explicit MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), server `instructions` direct agents to call `ctx_status(runDoctor: true)` + `tail_logs` on failure, mutating tools accept `dry_run: true`, and destructive operations (bulk archive >=5 items, wildcard cross-project `ctx_dream`) require explicit `confirm: true`.
 - **Diagnostics**: `magic-memory doctor --json`, `magic-memory status --json`, `magic-memory logs --lines 100 --json`, `magic-memory debug-bundle --out <path.zip> --json`.
 - **Logs**: `<profile>/logs/app.jsonl.YYYY-MM-DD` (daily rolling JSONL, 14-day retention, secret-redacted, `MAGIC_MEMORY_LOG` env level filter; human WARN+ to `stderr`, NEVER to `stdout`). Every mutation emits an `audit` target event with `source=cli|mcp|gui`.

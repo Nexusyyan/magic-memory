@@ -26,7 +26,7 @@ const RETIRED_PATTERNS: readonly { readonly label: string; readonly pattern: Reg
   { label: 'map-memories', pattern: /\bmap-memories\b/i },
   { label: 'review-user-memories', pattern: /\breview-user-memories\b/i },
   { label: '6-task Dreamer', pattern: /6-task\s+dreamer|dreamer\s+6-task/i },
-  { label: '5-tab', pattern: /\b5-tab\b|\b5\s+tabs\b/i },
+  { label: '4-tab', pattern: /\b4-tab\b|\b4\s+tabs\b/i },
 ]
 
 function readRepoDoc(relPath: string): string {
@@ -56,18 +56,19 @@ describe('Documentation consistency with core runtime contracts', () => {
     }
   })
 
-  it('keeps SKILL.md aligned with 4-tab UI, default search sources, Decision 2, Gemini Native Embedding, and ACP', () => {
+  it('keeps SKILL.md aligned with 5-tab UI, default search sources, Decision 2, Gemini Native Embedding, and ACP', () => {
     const skill = readRepoDoc('packages/plugin-agy/skills/memory-ops/SKILL.md')
 
     expect(skill.startsWith('---')).toBe(true)
     expect(skill).toContain('name: memory-ops')
     expect(skill).not.toMatch(/\bTelemetry\b\s+tab/i)
-    expect(skill).not.toMatch(/\bschema\s+v[345]\b|\(`v[345]`/i)
+    expect(skill).not.toMatch(/\bschema\s+v[3456]\b|\(`v[3456]`/i)
     expect(skill).not.toMatch(/\bretrospective\b/i)
     expect(skill).toContain('memory_revisions')
     expect(skill).toContain('["memory", "episode"]')
     expect(skill).toContain('["session"]')
     expect(skill).toContain('Memories')
+    expect(skill).toContain('Review')
     expect(skill).toContain('Episodes')
     expect(skill).toContain('Ops')
     expect(skill).toContain('Settings')
@@ -76,14 +77,16 @@ describe('Documentation consistency with core runtime contracts', () => {
     expect(skill).toContain('agy acp')
   })
 
-  it('keeps README.md aligned on 4-tab UI, Decision 2, Gemini Native Embedding, and compliant ACP framing', () => {
+  it('keeps README.md aligned on 5-tab UI, Review CLI, Decision 2, Gemini Native Embedding, and compliant ACP framing', () => {
     const readme = readRepoDoc('README.md')
 
-    expect(readme).toContain('4-tab')
+    expect(readme).toContain('5-tab')
     expect(readme).toContain('Memories')
+    expect(readme).toContain('Review')
     expect(readme).toContain('Episodes')
     expect(readme).toContain('Ops')
     expect(readme).toContain('Settings')
+    expect(readme).toContain('review list')
     expect(readme).toContain('Gemini Decision 2')
     expect(readme).toContain('Gemini Native')
     expect(readme).toContain('agy acp')

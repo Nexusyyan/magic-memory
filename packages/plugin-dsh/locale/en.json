@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Magic Memory",
-    "description": "Closed-loop cross-session memory engine for DeepSeek Harness: zero-native SQLite FTS5 + CJK hybrid search, optional remote embeddings, KV-cache-stable baseline & post-compaction re-anchoring, background fact extractor, Dreamer self-maintenance, and native Web/Desktop right-sidebar dashboard."
+    "description": "Closed-loop cross-session memory engine for DeepSeek Harness: zero-native SQLite v7 FTS5 + CJK hybrid search, human approval gate with AI proposals & semantic rejection suppression, optional remote embeddings, KV-cache-stable baseline & post-compaction re-anchoring, background fact extractor, 3-task Dreamer self-maintenance, and native 5-tab Web/Desktop dashboard."
   }
 }

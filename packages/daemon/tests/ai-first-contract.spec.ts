@@ -4,9 +4,11 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { inflateRawSync } from 'node:zlib'
+import { MemoryEngine } from '@magic-memory/core'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { afterEach, describe, expect, it } from 'vitest'
+import { CORE_VERSION, DAEMON_VERSION, DaemonServer } from '../src/index.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const CLI_BUNDLE = resolve(__dirname, '../dist/cli.mjs')
@@ -426,5 +428,299 @@ describe('AI-First Real-Process CLI & MCP Contract (dist/cli.mjs)', () => {
     expect(logsJson.ok).toBe(true)
     expect(logsJson.count).toBeGreaterThanOrEqual(5)
     expect(logsJson.lines.some(l => l.target === 'audit' && l.source === 'mcp' && l.action === 'memory.archive')).toBe(true)
+  })
+
+  it('exercises real-process CLI review suite (list/baseline/approve/demote/reject/proposal/suppressions), memory write approval/policy, and memory list --approval with exit codes 0/1/2', async () => {
+    expect(existsSync(CLI_BUNDLE), 'dist/cli.mjs must be built before running contract tests').toBe(true)
+
+    const profileDir = makeTempDir('mm-review-cli-')
+    const workspaceDir = makeTempDir('mm-review-work-')
+    const dbPath = join(profileDir, 'memory.db')
+
+    // 1. Human CLI memory write starts approvalState="approved" & enforces 280/400 char cap with policy hint
+    const tooLongRes = runBuiltCli([
+      '--profile', profileDir,
+      'memory', 'write',
+      '--cwd', workspaceDir,
+      '--category', 'PROJECT_RULES',
+      '--content', 'A'.repeat(285),
+      '--json',
+    ])
+    expect(tooLongRes.status).toBe(1)
+    const tooLongEnv = JSON.parse(tooLongRes.stdout) as { ok: boolean; error: { code: string; message: string; hint: string } }
+    expect(tooLongEnv.ok).toBe(false)
+    expect(tooLongEnv.error.code).toBe('INVALID_ARGUMENT')
+    expect(tooLongEnv.error.message).toContain('280')
+    expect(tooLongEnv.error.hint).toContain('280')
+
+    const humanWriteRes = runBuiltCli([
+      '--profile', profileDir,
+      'memory', 'write',
+      '--cwd', workspaceDir,
+      '--category', 'PROJECT_RULES',
+      '--content', 'Human CLI writes start approved immediately.',
+      '--importance', '90',
+      '--json',
+    ])
+    expect(humanWriteRes.status).toBe(0)
+    const humanWriteEnv = JSON.parse(humanWriteRes.stdout) as {
+      ok: boolean
+      data: { approvalState: string; memory: { id: number; projectId: string; approvalState: string; approvedBy: string | null } }
+    }
+    expect(humanWriteEnv.ok).toBe(true)
+    expect(humanWriteEnv.data.approvalState).toBe('approved')
+    expect(humanWriteEnv.data.memory.approvalState).toBe('approved')
+    expect(humanWriteEnv.data.memory.approvedBy).toBe('user')
+    const humanMemId = humanWriteEnv.data.memory.id
+    const projectId = humanWriteEnv.data.memory.projectId
+
+    // Seed pending AI memories & AI proposals directly in the isolated DB
+    const seed = new MemoryEngine({ dbPath }, { defaultHarness: 'agy' })
+    const aiPendingA = seed.writeMemory({
+      projectId,
+      category: 'CONSTRAINTS',
+      content: 'Pending AI constraint A waiting for approval.',
+      importance: 85,
+      sourceKind: 'agent',
+    }).memory
+    const aiPendingB = seed.writeMemory({
+      projectId,
+      category: 'CONSTRAINTS',
+      content: 'Pending AI constraint B to demote to search-only.',
+      importance: 80,
+      sourceKind: 'agent',
+    }).memory
+    const aiPendingC = seed.writeMemory({
+      projectId,
+      category: 'PROJECT_RULES',
+      content: 'Pending AI rule C to reject and suppress.',
+      importance: 80,
+      sourceKind: 'agent',
+    }).memory
+    const propAcceptTarget = seed.writeMemory({
+      projectId,
+      category: 'ARCHITECTURE',
+      content: 'Initial architecture note for proposal accept.',
+      importance: 85,
+      sourceKind: 'user',
+    }).memory
+    seed.proposeMemoryChange({
+      id: propAcceptTarget.id,
+      projectId,
+      op: 'update',
+      content: 'Refined architecture note proposed by Dreamer curate.',
+      reason: 'clarify subsystem boundary',
+      actor: { actorKind: 'dreamer', actorHarness: 'agy' },
+    })
+    const propDismissTarget = seed.writeMemory({
+      projectId,
+      category: 'ARCHITECTURE',
+      content: 'Approved architecture note for proposal dismiss.',
+      importance: 85,
+      sourceKind: 'user',
+    }).memory
+    seed.proposeMemoryChange({
+      id: propDismissTarget.id,
+      projectId,
+      op: 'archive',
+      reason: 'suspected unused module',
+      actor: { actorKind: 'dreamer', actorHarness: 'agy' },
+    })
+    seed.dispose()
+
+    // 2. memory list --approval pending|approved|demoted|all (+ exit 2 on invalid value)
+    const badApproval = runBuiltCli(['--profile', profileDir, 'memory', 'list', '--cwd', workspaceDir, '--approval', 'bogus', '--json'])
+    expect(badApproval.status).toBe(2)
+    expect((JSON.parse(badApproval.stdout) as { error: { code: string } }).error.code).toBe('INVALID_ARGUMENT')
+
+    const listPending = runBuiltCli(['--profile', profileDir, 'memory', 'list', '--cwd', workspaceDir, '--approval', 'pending', '--json'])
+    expect(listPending.status).toBe(0)
+    const pendingIds = (JSON.parse(listPending.stdout) as { data: { memories: Array<{ id: number }> } }).data.memories.map(m => m.id)
+    expect(pendingIds).toEqual(expect.arrayContaining([aiPendingA.id, aiPendingB.id, aiPendingC.id]))
+    expect(pendingIds).not.toContain(humanMemId)
+
+    const listApproved = runBuiltCli(['--profile', profileDir, 'memory', 'list', '--cwd', workspaceDir, '--approval', 'approved', '--json'])
+    expect(listApproved.status).toBe(0)
+    const approvedIds = (JSON.parse(listApproved.stdout) as { data: { memories: Array<{ id: number }> } }).data.memories.map(m => m.id)
+    expect(approvedIds).toContain(humanMemId)
+    expect(approvedIds).not.toContain(aiPendingA.id)
+
+    // 3. review list (all / pending / proposals + human output + exit 2 on invalid bucket/limit)
+    const revListAll = runBuiltCli(['--profile', profileDir, 'review', 'list', '--bucket', 'all', '--json'])
+    expect(revListAll.status).toBe(0)
+    const revAllData = (JSON.parse(revListAll.stdout) as {
+      ok: boolean
+      data: { counts: { all: number; pending: number; proposals: number }; items: Array<{ memory: { id: number } }> }
+    }).data
+    expect(revAllData.counts.pending).toBe(3)
+    expect(revAllData.counts.proposals).toBe(2)
+    expect(revAllData.counts.all).toBe(5)
+
+    const revListHuman = runBuiltCli(['--profile', profileDir, 'review', 'list', '--bucket', 'proposals'])
+    expect(revListHuman.status).toBe(0)
+    expect(revListHuman.stdout).toContain('Review queue')
+    expect(revListHuman.stdout).toContain('proposal(update)')
+
+    const badBucket = runBuiltCli(['--profile', profileDir, 'review', 'list', '--bucket', 'invalid', '--json'])
+    expect(badBucket.status).toBe(2)
+    const badLimit = runBuiltCli(['--profile', profileDir, 'review', 'list', '--limit', '0', '--json'])
+    expect(badLimit.status).toBe(2)
+
+    // 4. review baseline excludes pending AI memories and includes approved memories
+    const baseBefore = runBuiltCli(['--profile', profileDir, 'review', 'baseline', '--cwd', workspaceDir, '--json'])
+    expect(baseBefore.status).toBe(0)
+    const baseBeforeIds = (JSON.parse(baseBefore.stdout) as {
+      data: { projectMemories: Array<{ memory: { id: number } }> }
+    }).data.projectMemories.map(item => item.memory.id)
+    expect(baseBeforeIds).toContain(humanMemId)
+    expect(baseBeforeIds).not.toContain(aiPendingA.id)
+
+    const baseHuman = runBuiltCli(['--profile', profileDir, 'review', 'baseline', '--project', projectId])
+    expect(baseHuman.status).toBe(0)
+    expect(baseHuman.stdout).toContain('Baseline preview for')
+
+    // 5. review approve (--dry-run, real approve, usage exit 2, NOT_FOUND exit 1)
+    expect(runBuiltCli(['--profile', profileDir, 'review', 'approve', '--json']).status).toBe(2)
+    expect(runBuiltCli(['--profile', profileDir, 'review', 'approve', 'not-an-id', '--json']).status).toBe(2)
+    expect(runBuiltCli(['--profile', profileDir, 'review', 'approve', '999999', '--json']).status).toBe(1)
+
+    const dryApprove = runBuiltCli(['--profile', profileDir, 'review', 'approve', String(aiPendingA.id), '--dry-run', '--json'])
+    expect(dryApprove.status).toBe(0)
+    expect((JSON.parse(dryApprove.stdout) as { data: { dryRun: boolean; count: number } }).data.dryRun).toBe(true)
+
+    const realApprove = runBuiltCli(['--profile', profileDir, 'review', 'approve', String(aiPendingA.id), '--json'])
+    expect(realApprove.status).toBe(0)
+    expect((JSON.parse(realApprove.stdout) as { data: { memory: { approvalState: string } } }).data.memory.approvalState).toBe('approved')
+
+    const baseAfterApprove = runBuiltCli(['--profile', profileDir, 'review', 'baseline', '--project', projectId, '--json'])
+    const baseAfterIds = (JSON.parse(baseAfterApprove.stdout) as {
+      data: { projectMemories: Array<{ memory: { id: number } }> }
+    }).data.projectMemories.map(item => item.memory.id)
+    expect(baseAfterIds).toContain(aiPendingA.id)
+
+    // 6. review demote (--dry-run + real demote -> approvalState="demoted")
+    const dryDemote = runBuiltCli(['--profile', profileDir, 'review', 'demote', String(aiPendingB.id), '--dry-run', '--json'])
+    expect(dryDemote.status).toBe(0)
+    expect((JSON.parse(dryDemote.stdout) as { data: { dryRun: boolean } }).data.dryRun).toBe(true)
+
+    const realDemote = runBuiltCli(['--profile', profileDir, 'review', 'demote', String(aiPendingB.id), '--json'])
+    expect(realDemote.status).toBe(0)
+    expect((JSON.parse(realDemote.stdout) as { data: { memory: { approvalState: string } } }).data.memory.approvalState).toBe('demoted')
+
+    const listDemoted = runBuiltCli(['--profile', profileDir, 'memory', 'list', '--project', projectId, '--approval', 'demoted', '--json'])
+    expect((JSON.parse(listDemoted.stdout) as { data: { memories: Array<{ id: number }> } }).data.memories.map(m => m.id)).toContain(aiPendingB.id)
+
+    // 7. review reject (--dry-run + real reject with --reason -> archives + creates suppression)
+    const dryReject = runBuiltCli([
+      '--profile', profileDir,
+      'review', 'reject', String(aiPendingC.id),
+      '--reason', 'not durable policy',
+      '--dry-run',
+      '--json',
+    ])
+    expect(dryReject.status).toBe(0)
+    expect((JSON.parse(dryReject.stdout) as { data: { dryRun: boolean } }).data.dryRun).toBe(true)
+
+    const realReject = runBuiltCli([
+      '--profile', profileDir,
+      'review', 'reject', String(aiPendingC.id),
+      '--reason', 'not durable policy',
+      '--json',
+    ])
+    expect(realReject.status).toBe(0)
+    expect((JSON.parse(realReject.stdout) as { data: { memory: { status: string } } }).data.memory.status).toBe('archived')
+
+    // 8. review proposal accept|dismiss (--dry-run, real, CONFLICT exit 1, bad subcommand exit 2)
+    expect(runBuiltCli(['--profile', profileDir, 'review', 'proposal', 'bogus', String(propAcceptTarget.id), '--json']).status).toBe(2)
+    expect(runBuiltCli(['--profile', profileDir, 'review', 'proposal', 'accept', 'abc', '--json']).status).toBe(2)
+
+    const dryAcceptProp = runBuiltCli(['--profile', profileDir, 'review', 'proposal', 'accept', String(propAcceptTarget.id), '--dry-run', '--json'])
+    expect(dryAcceptProp.status).toBe(0)
+    expect((JSON.parse(dryAcceptProp.stdout) as { data: { dryRun: boolean; proposalOp: string } }).data.proposalOp).toBe('update')
+
+    const acceptProp = runBuiltCli(['--profile', profileDir, 'review', 'proposal', 'accept', String(propAcceptTarget.id), '--json'])
+    expect(acceptProp.status).toBe(0)
+    expect((JSON.parse(acceptProp.stdout) as { data: { memory: { content: string; proposalOp: string | null } } }).data.memory.content).toContain('Refined architecture note')
+    expect((JSON.parse(acceptProp.stdout) as { data: { memory: { proposalOp: string | null } } }).data.memory.proposalOp).toBeNull()
+
+    // Re-accepting after cleared proposal -> exit code 1 CONFLICT
+    const acceptAgain = runBuiltCli(['--profile', profileDir, 'review', 'proposal', 'accept', String(propAcceptTarget.id), '--json'])
+    expect(acceptAgain.status).toBe(1)
+
+    const dismissProp = runBuiltCli(['--profile', profileDir, 'review', 'proposal', 'dismiss', String(propDismissTarget.id), '--json'])
+    expect(dismissProp.status).toBe(0)
+    const dismissedMem = (JSON.parse(dismissProp.stdout) as { data: { memory: { status: string; proposalOp: string | null } } }).data.memory
+    expect(dismissedMem.status).toBe('active')
+    expect(dismissedMem.proposalOp).toBeNull()
+
+    // 9. review suppressions list|remove (--dry-run, real remove, NOT_FOUND exit 1, bad action exit 2)
+    expect(runBuiltCli(['--profile', profileDir, 'review', 'suppressions', 'bogus', '--json']).status).toBe(2)
+    expect(runBuiltCli(['--profile', profileDir, 'review', 'suppressions', 'remove', '--json']).status).toBe(2)
+
+    const supList = runBuiltCli(['--profile', profileDir, 'review', 'suppressions', 'list', '--project', projectId, '--json'])
+    expect(supList.status).toBe(0)
+    const supData = (JSON.parse(supList.stdout) as {
+      data: { count: number; suppressions: Array<{ id: number; reason: string | null }> }
+    }).data
+    expect(supData.count).toBe(1)
+    expect(supData.suppressions[0]?.reason).toBe('not durable policy')
+    const supId = supData.suppressions[0]!.id
+
+    const dryRemoveSup = runBuiltCli(['--profile', profileDir, 'review', 'suppressions', 'remove', String(supId), '--dry-run', '--json'])
+    expect(dryRemoveSup.status).toBe(0)
+    expect((JSON.parse(dryRemoveSup.stdout) as { data: { dryRun: boolean } }).data.dryRun).toBe(true)
+
+    const removeSup = runBuiltCli(['--profile', profileDir, 'review', 'suppressions', 'remove', String(supId), '--json'])
+    expect(removeSup.status).toBe(0)
+    expect((JSON.parse(removeSup.stdout) as { data: { removed: boolean; id: number } }).data.removed).toBe(true)
+
+    const removeAgain = runBuiltCli(['--profile', profileDir, 'review', 'suppressions', 'remove', String(supId), '--json'])
+    expect(removeAgain.status).toBe(1)
+    expect((JSON.parse(removeAgain.stdout) as { error: { code: string } }).error.code).toBe('NOT_FOUND')
+
+    // 10. Verify active daemon HTTP RPC routing for CLI review commands
+    const daemonEngine = new MemoryEngine({ dbPath }, { defaultHarness: 'cli' })
+    const daemonServer = new DaemonServer({
+      engine: daemonEngine,
+      host: '127.0.0.1',
+      port: 0,
+      tokenPath: join(profileDir, 'daemon.token'),
+      env: { ...process.env, MAGIC_MEMORY_PROFILE: profileDir, MAGIC_MEMORY_HOME: profileDir },
+    })
+    const addr = await daemonServer.start()
+    disposers.push(async () => {
+      await daemonServer.stop()
+      daemonEngine.dispose()
+    })
+    writeFileSync(
+      join(profileDir, 'daemon.json'),
+      JSON.stringify({
+        pid: process.pid,
+        host: addr.host,
+        port: addr.port,
+        dbPath,
+        version: DAEMON_VERSION,
+        coreVersion: CORE_VERSION,
+        startedAt: Date.now(),
+      }),
+      'utf8',
+    )
+
+    const daemonPending = daemonEngine.writeMemory({
+      projectId,
+      category: 'PROJECT_RULES',
+      content: 'Pending rule approved through active daemon HTTP RPC.',
+      importance: 88,
+      sourceKind: 'agent',
+    }).memory
+
+    const viaDaemonList = runBuiltCli(['--profile', profileDir, 'review', 'list', '--bucket', 'pending', '--json'])
+    expect(viaDaemonList.status).toBe(0)
+    expect((JSON.parse(viaDaemonList.stdout) as { data: { items: Array<{ memory: { id: number } }> } }).data.items.some(i => i.memory.id === daemonPending.id)).toBe(true)
+
+    const viaDaemonApprove = runBuiltCli(['--profile', profileDir, 'review', 'approve', String(daemonPending.id), '--json'])
+    expect(viaDaemonApprove.status).toBe(0)
+    expect((JSON.parse(viaDaemonApprove.stdout) as { data: { memory: { approvalState: string } } }).data.memory.approvalState).toBe('approved')
+    expect(daemonEngine.getMemory(daemonPending.id)?.approvalState).toBe('approved')
   })
 })
