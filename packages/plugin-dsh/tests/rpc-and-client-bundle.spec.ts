@@ -24,7 +24,7 @@ afterEach(() => {
 })
 
 describe('Host RPC Bridge & Compiled Browser Client Bundle (`dist/client.js`) End-to-End', () => {
-  it('loads compiled dist/client.js via window.__ModuleLoader__, mounts Left-Sidebar, Header Button, and Right-Sidebar Tab, and drives live 4-Tab CRUD against SQLite', async () => {
+  it('loads compiled dist/client.js via window.__ModuleLoader__, mounts Left-Sidebar, Header Button, and Right-Sidebar Tab, and drives live 5-Tab CRUD & Review against SQLite', async () => {
     // 1. Stand up real Host MagicMemoryService backed by in-memory SQLite
     const hostCtx = new Context()
     contexts.push(hostCtx)
@@ -244,7 +244,7 @@ describe('Host RPC Bridge & Compiled Browser Client Bundle (`dist/client.js`) En
 
     expect(screen.getByTestId('magic-memory-panel').getAttribute('data-variant')).toBe('sidebar')
     expect(typeof boundRefresh).toBe('function')
-    expect(screen.getAllByRole('tab')).toHaveLength(4)
+    expect(screen.getAllByRole('tab')).toHaveLength(5)
 
     // Tab 1: Memories loads existing memory, verifies native <select> project picker, & creates a new memory
     await waitFor(() => {
@@ -267,13 +267,19 @@ describe('Host RPC Bridge & Compiled Browser Client Bundle (`dist/client.js`) En
     expect(allMemories).toHaveLength(2)
     expect(allMemories.every(m => m.sourceHarness === 'dsh')).toBe(true)
 
-    // Tab 2: Episodes (notes retired in Route-B v4)
+    // Tab 2: Review (shows pending AI memory from seed and supports live approval via /api/dsh-magic-memory)
+    fireEvent.click(screen.getByRole('tab', { name: /Review/i }))
+    await waitFor(() => {
+      expect(screen.getByText(/Sidebar dashboard talks to Host exclusively through \/api\/dsh-magic-memory\./)).toBeTruthy()
+    })
+
+    // Tab 3: Episodes (notes retired in Route-B v4)
     fireEvent.click(screen.getByRole('tab', { name: /Episodes/i }))
     await waitFor(() => {
       expect(screen.getByText('Added Right-Sidebar Memory Panel')).toBeTruthy()
     })
 
-    // Tab 3: Ops (2-task Dreamer + Queue + Snapshots + Doctor + Export Markdown)
+    // Tab 4: Ops (3-task Dreamer + Queue + Snapshots + Doctor + Export Markdown)
     fireEvent.click(screen.getByRole('tab', { name: /Ops/i }))
     await waitFor(() => {
       expect(screen.getByText('housekeep')).toBeTruthy()
