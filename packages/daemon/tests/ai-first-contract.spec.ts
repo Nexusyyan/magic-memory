@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -9,6 +9,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { afterEach, describe, expect, it } from 'vitest'
 import { CORE_VERSION, DAEMON_VERSION, DaemonServer } from '../src/index.js'
+import { buildBrowserLaunchCommand } from '../src/cli/index.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const CLI_BUNDLE = resolve(__dirname, '../dist/cli.mjs')
@@ -46,6 +47,46 @@ function runBuiltCli(
     stdout: res.stdout ?? '',
     stderr: res.stderr ?? '',
   }
+}
+
+function runBuiltCliAsync(
+  args: readonly string[],
+  envOverrides: Record<string, string | undefined> = {},
+): Promise<{ readonly status: number | null; readonly stdout: string; readonly stderr: string }> {
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  delete env['MAGIC_MEMORY_PROFILE']
+  delete env['MAGIC_MEMORY_HOME']
+  delete env['MAGIC_MEMORY_DB']
+  delete env['MAGIC_MEMORY_HOOK_SOCK']
+  delete env['MAGIC_MEMORY_LOG']
+  for (const [k, v] of Object.entries(envOverrides)) {
+    if (v === undefined) delete env[k]
+    else env[k] = v
+  }
+  return new Promise((resolveRun, rejectRun) => {
+    const child = spawn(process.execPath, [CLI_BUNDLE, ...args], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let stdout = ''
+    let stderr = ''
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL') } catch { /* ignore */ }
+      rejectRun(new Error(`CLI timed out: ${args.join(' ')}`))
+    }, 15_000)
+    child.stdout?.setEncoding('utf8')
+    child.stderr?.setEncoding('utf8')
+    child.stdout?.on('data', chunk => { stdout += chunk })
+    child.stderr?.on('data', chunk => { stderr += chunk })
+    child.once('error', err => {
+      clearTimeout(timer)
+      rejectRun(err)
+    })
+    child.once('close', code => {
+      clearTimeout(timer)
+      resolveRun({ status: code, stdout, stderr })
+    })
+  })
 }
 
 /** Minimal PKZIP reader to verify real compressed entries in debug-bundle ZIP archives. */
@@ -722,5 +763,187 @@ describe('AI-First Real-Process CLI & MCP Contract (dist/cli.mjs)', () => {
     expect(viaDaemonApprove.status).toBe(0)
     expect((JSON.parse(viaDaemonApprove.stdout) as { data: { memory: { approvalState: string } } }).data.memory.approvalState).toBe('approved')
     expect(daemonEngine.getMemory(daemonPending.id)?.approvalState).toBe('approved')
+  })
+
+  it('supports `magic-memory ui` with offline exit code 1, live temp-profile discovery, --print-url auth, and zero token leaks in --json or JSONL logs', async () => {
+    expect(existsSync(CLI_BUNDLE), 'dist/cli.mjs must be built before running contract tests').toBe(true)
+
+    // 1. Help outputs document `ui` and OS browser launch commands match darwin/win32/linux contracts
+    expect(buildBrowserLaunchCommand('http://127.0.0.1:19456/?token=abc', 'darwin')).toEqual({
+      command: 'open',
+      args: ['http://127.0.0.1:19456/?token=abc'],
+    })
+    expect(buildBrowserLaunchCommand('http://127.0.0.1:19456/?token=abc', 'win32')).toEqual({
+      command: 'cmd',
+      args: ['/c', 'start', '', 'http://127.0.0.1:19456/?token=abc'],
+    })
+    expect(buildBrowserLaunchCommand('http://127.0.0.1:19456/?token=abc', 'linux')).toEqual({
+      command: 'xdg-open',
+      args: ['http://127.0.0.1:19456/?token=abc'],
+    })
+
+    const helpJsonRes = runBuiltCli(['help', '--json'])
+    expect(helpJsonRes.status).toBe(0)
+    const helpCommands = (JSON.parse(helpJsonRes.stdout) as { ok: boolean; data: { commands: string[] } }).data.commands
+    expect(helpCommands).toContain('ui')
+
+    const helpTextRes = runBuiltCli(['--help'])
+    expect(helpTextRes.status).toBe(0)
+    expect(helpTextRes.stdout).toContain('magic-memory ui')
+
+    // 2. Usage validation returns exit code 2
+    const offlineProfileDir = makeTempDir('mm-ui-offline-')
+    const badPortRes = runBuiltCli(['--profile', offlineProfileDir, 'ui', '--port', '0', '--no-open', '--json'])
+    expect(badPortRes.status).toBe(2)
+    expect((JSON.parse(badPortRes.stdout) as { ok: boolean; error: { code: string } }).error.code).toBe('INVALID_ARGUMENT')
+
+    const badHostRes = runBuiltCli(['--profile', offlineProfileDir, 'ui', '--host', 'example.com', '--no-open', '--json'])
+    expect(badHostRes.status).toBe(2)
+    expect((JSON.parse(badHostRes.stdout) as { ok: boolean; error: { code: string } }).error.code).toBe('INVALID_ARGUMENT')
+
+    // 3. Offline isolated profile returns exit code 1 with actionable hint (never probes default live daemon)
+    const offlineJsonRes = runBuiltCli(['--profile', offlineProfileDir, 'ui', '--no-open', '--json'])
+    expect(offlineJsonRes.status).toBe(1)
+    const offlineEnv = JSON.parse(offlineJsonRes.stdout) as {
+      ok: boolean
+      error: { code: string; message: string; hint: string }
+    }
+    expect(offlineEnv.ok).toBe(false)
+    expect(offlineEnv.error.code).toBe('DAEMON_UNAVAILABLE')
+    expect(offlineEnv.error.hint).toContain('magic-memory daemon start')
+    expect(offlineEnv.error.hint).toContain('LaunchAgent')
+
+    const offlineHumanRes = runBuiltCli(['--profile', offlineProfileDir, 'ui', '--no-open'])
+    expect(offlineHumanRes.status).toBe(1)
+    expect(offlineHumanRes.stdout).toBe('')
+    expect(offlineHumanRes.stderr).toContain('error [DAEMON_UNAVAILABLE]:')
+    expect(offlineHumanRes.stderr).toContain('magic-memory daemon start')
+
+    // 4. Live temp-profile daemon discovery via daemon.json + daemon.token
+    const profileDir = makeTempDir('mm-ui-live-')
+    const dbPath = join(profileDir, 'memory.db')
+    const tokenPath = join(profileDir, 'daemon.token')
+    const statePath = join(profileDir, 'daemon.json')
+
+    const engine = new MemoryEngine({ dbPath }, { defaultHarness: 'cli' })
+    const daemonServer = new DaemonServer({
+      engine,
+      host: '127.0.0.1',
+      port: 0,
+      tokenPath,
+      env: { ...process.env, MAGIC_MEMORY_PROFILE: profileDir, MAGIC_MEMORY_HOME: profileDir },
+    })
+    const addr = await daemonServer.start()
+    disposers.push(async () => {
+      await daemonServer.stop()
+      engine.dispose()
+    })
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        pid: process.pid,
+        host: addr.host,
+        port: addr.port,
+        dbPath,
+        version: DAEMON_VERSION,
+        coreVersion: CORE_VERSION,
+        startedAt: Date.now(),
+      }),
+      'utf8',
+    )
+
+    const rawToken = readFileSync(tokenPath, 'utf8').trim()
+    expect(rawToken.length).toBeGreaterThanOrEqual(32)
+    const expectedConsoleUrl = `${addr.url}/`
+
+    // 4a. `ui --no-open --json` succeeds without exposing raw token
+    const uiJsonRes = await runBuiltCliAsync(['--profile', profileDir, 'ui', '--no-open', '--json'])
+    expect(uiJsonRes.status).toBe(0)
+    expect(uiJsonRes.stderr).toBe('')
+    expect(uiJsonRes.stdout).not.toContain(rawToken)
+    const uiEnv = JSON.parse(uiJsonRes.stdout) as {
+      ok: boolean
+      data: {
+        url: string
+        opened: boolean
+        daemonRunning: boolean
+        pid: number | null
+        tokenConfigured: boolean
+      }
+    }
+    expect(uiEnv).toEqual({
+      ok: true,
+      data: {
+        url: expectedConsoleUrl,
+        opened: false,
+        daemonRunning: true,
+        pid: process.pid,
+        tokenConfigured: true,
+      },
+    })
+
+    // 4b. `--print-url --json` STILL never exposes raw token in JSON output
+    const uiPrintJsonRes = await runBuiltCliAsync(['--profile', profileDir, 'ui', '--no-open', '--print-url', '--json'])
+    expect(uiPrintJsonRes.status).toBe(0)
+    expect(uiPrintJsonRes.stdout).not.toContain(rawToken)
+
+    // 4c. Default non-JSON `--no-open` prints clean URL without raw token
+    const uiHumanRes = await runBuiltCliAsync(['--profile', profileDir, 'ui', '--no-open'])
+    expect(uiHumanRes.status).toBe(0)
+    expect(uiHumanRes.stdout).toContain(expectedConsoleUrl)
+    expect(uiHumanRes.stdout).not.toContain(rawToken)
+
+    // 4d. Explicit `--print-url` (non-JSON) prints authenticated URL that actually authenticates GET /
+    const uiPrintUrlRes = await runBuiltCliAsync(['--profile', profileDir, 'ui', '--no-open', '--print-url'])
+    expect(uiPrintUrlRes.status).toBe(0)
+    const printedUrl = uiPrintUrlRes.stdout.trim()
+    expect(printedUrl).toBe(`${expectedConsoleUrl}?token=${encodeURIComponent(rawToken)}`)
+    const authResp = await fetch(printedUrl)
+    expect(authResp.status).toBe(200)
+    expect(authResp.headers.get('set-cookie')).toContain('mm_ui_session=')
+
+    // 4e. JSONL logs exist and NEVER contain raw token or `?token=`
+    const logsDir = join(profileDir, 'logs')
+    expect(existsSync(logsDir)).toBe(true)
+    const logFiles = readdirSync(logsDir).filter(f => /^app\.jsonl\.\d{4}-\d{2}-\d{2}$/.test(f))
+    expect(logFiles.length).toBeGreaterThanOrEqual(1)
+    for (const file of logFiles) {
+      const content = readFileSync(join(logsDir, file), 'utf8')
+      expect(content, `log file ${file} must never leak raw daemon token`).not.toContain(rawToken)
+      expect(content, `log file ${file} must never log ?token= query string`).not.toContain('?token=')
+    }
+
+    // 5. Explicit --host/--port works without daemon.json, and reflects missing daemon.token via tokenConfigured=false
+    rmSync(statePath, { force: true })
+    const explicitRes = await runBuiltCliAsync([
+      '--profile', profileDir,
+      'ui',
+      '--host', addr.host,
+      '--port', String(addr.port),
+      '--no-open',
+      '--json',
+    ])
+    expect(explicitRes.status).toBe(0)
+    expect(explicitRes.stdout).not.toContain(rawToken)
+    expect((JSON.parse(explicitRes.stdout) as { data: { url: string; tokenConfigured: boolean } }).data).toMatchObject({
+      url: expectedConsoleUrl,
+      tokenConfigured: true,
+    })
+
+    rmSync(tokenPath, { force: true })
+    const noTokenRes = await runBuiltCliAsync([
+      '--profile', profileDir,
+      'ui',
+      '--host', addr.host,
+      '--port', String(addr.port),
+      '--no-open',
+      '--json',
+    ])
+    expect(noTokenRes.status).toBe(0)
+    expect((JSON.parse(noTokenRes.stdout) as { data: { url: string; tokenConfigured: boolean; pid: number | null } }).data).toMatchObject({
+      url: expectedConsoleUrl,
+      tokenConfigured: false,
+      pid: null,
+    })
   })
 })

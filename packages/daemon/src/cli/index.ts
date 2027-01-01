@@ -12,7 +12,7 @@
  *   never overwrites or removes another live daemon's `daemon.json`.
  */
 
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import {
   accessSync,
   chmodSync,
@@ -82,6 +82,7 @@ import {
   DEFAULT_DAEMON_HOST,
   DEFAULT_DAEMON_PORT,
   DaemonServer,
+  isLoopbackHostHeader,
   loadOrCreateDaemonToken,
   resolveDaemonStatePath,
   resolveDaemonTokenPath,
@@ -458,6 +459,8 @@ const CLI_PARSE_OPTIONS = {
   'dry-run': { type: 'boolean', default: false },
   confirm: { type: 'boolean', default: false },
   'print-config': { type: 'boolean', default: false },
+  'no-open': { type: 'boolean', default: false },
+  'print-url': { type: 'boolean', default: false },
   help: { type: 'boolean', short: 'h', default: false },
   json: { type: 'boolean', default: false },
 } as const
@@ -712,6 +715,38 @@ function formatSuppressionsHuman(suppressions: readonly RejectionSuppressionReco
   ].join('\n')
 }
 
+function formatDaemonBaseUrl(host: string, port: number): string {
+  const trimmed = host.trim()
+  const hostPart = trimmed.includes(':') && !trimmed.startsWith('[') ? `[${trimmed}]` : trimmed
+  return `http://${hostPart}:${port}`
+}
+
+export function buildBrowserLaunchCommand(
+  targetUrl: string,
+  platform: NodeJS.Platform = process.platform,
+): { readonly command: string; readonly args: readonly string[] } {
+  if (platform === 'darwin') {
+    return { command: 'open', args: [targetUrl] }
+  }
+  if (platform === 'win32') {
+    return { command: 'cmd', args: ['/c', 'start', '', targetUrl] }
+  }
+  return { command: 'xdg-open', args: [targetUrl] }
+}
+
+function openUrlInBrowser(targetUrl: string): void {
+  const { command, args } = buildBrowserLaunchCommand(targetUrl)
+  const child = spawn(command, [...args], {
+    detached: true,
+    stdio: 'ignore',
+    ...(process.platform === 'win32' ? { windowsHide: true } : {}),
+  })
+  child.on('error', () => {
+    // Non-fatal: detached OS URL opener may be unavailable in headless environments
+  })
+  child.unref()
+}
+
 function formatHumanError(code: AppErrorCode, message: string, hint: string): string {
   return `error [${code}]: ${message}\nhint: ${hint}\n`
 }
@@ -729,6 +764,7 @@ function printHelp(writeOut: (s: string) => void): void {
       '                      ({"ok":true,"data":...} or {"ok":false,"error":{"code","message","hint"}})',
       '',
       'Usage:',
+      '  magic-memory ui [--host <h>] [--port <p>] [--profile <dir>] [--no-open] [--print-url] [--json]',
       '  magic-memory status [--profile <dir>] [--host <h>] [--port <p>] [--json]',
       '  magic-memory doctor [--profile <dir>] [--repair] [--json]',
       '  magic-memory logs [--lines <n>] [--level trace|debug|info|warn|error] [--target <name>] [--profile <dir>] [--json]',
@@ -831,7 +867,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
       emitSuccess({
         version: DAEMON_VERSION,
         commands: [
-          'status', 'doctor', 'logs', 'debug-bundle', 'mcp', 'mcp-stdio',
+          'ui', 'status', 'doctor', 'logs', 'debug-bundle', 'mcp', 'mcp-stdio',
           'memory', 'review', 'search', 'daemon', 'queue', 'snapshot', 'project', 'dream',
         ],
       })
@@ -848,6 +884,133 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
   const effectiveDbPath = resolveEffectiveDbPath(dbFlag, cliEnv)
 
   try {
+    if (cmd === 'ui') {
+      if (sub) {
+        return emitError(
+          'INVALID_ARGUMENT',
+          `Unexpected argument "${sub}" for \`ui\`.`,
+          'Usage: magic-memory ui [--host <h>] [--port <p>] [--profile <dir>] [--no-open] [--print-url] [--json]',
+          2,
+        )
+      }
+
+      const hostFlag = flagString(flags, 'host')
+      if (hostFlag) {
+        const hostForCheck = hostFlag.includes(':') && !hostFlag.startsWith('[') ? `[${hostFlag}]` : hostFlag
+        if (!isLoopbackHostHeader(hostForCheck)) {
+          return emitError(
+            'INVALID_ARGUMENT',
+            `Non-loopback --host "${hostFlag}" is not allowed for \`ui\`.`,
+            'Use a loopback address such as 127.0.0.1, localhost, or ::1.',
+            2,
+          )
+        }
+      }
+
+      const rawPortFlag = flags['port']
+      let portOverride: number | undefined
+      if (rawPortFlag !== undefined) {
+        const parsedPort = parseOptionalPositiveIntFlag(flags, 'port', DEFAULT_DAEMON_PORT)
+        if (!parsedPort.ok || parsedPort.value > 65535) {
+          return emitError(
+            'INVALID_ARGUMENT',
+            `Invalid --port value "${typeof rawPortFlag === 'string' ? rawPortFlag : String(rawPortFlag)}". Expected an integer between 1 and 65535.`,
+            'Usage: magic-memory ui [--host <h>] [--port <p>] [--profile <dir>] [--no-open] [--print-url] [--json]',
+            2,
+          )
+        }
+        portOverride = parsedPort.value
+      }
+
+      const tokenPath = flagString(flags, 'token-file') ?? resolveDaemonTokenPath(cliEnv)
+      const explicitUrl = hostFlag || portOverride !== undefined
+        ? formatDaemonBaseUrl(hostFlag ?? DEFAULT_DAEMON_HOST, portOverride ?? DEFAULT_DAEMON_PORT)
+        : undefined
+      const isIsolatedProfile = Boolean(
+        profileFlag
+        || process.env['MAGIC_MEMORY_PROFILE']?.trim()
+        || process.env['MAGIC_MEMORY_HOME']?.trim(),
+      )
+
+      let probe = await probeLocalDaemon({
+        env: cliEnv,
+        tokenPath,
+        url: explicitUrl,
+        timeoutMs: 1500,
+      })
+      if (!probe.ok && !explicitUrl && !isIsolatedProfile) {
+        probe = await probeLocalDaemon({
+          env: cliEnv,
+          tokenPath,
+          url: formatDaemonBaseUrl(DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT),
+          timeoutMs: 1500,
+        })
+      }
+
+      if (!probe.ok) {
+        const targetDisplay = probe.url ?? explicitUrl ?? formatDaemonBaseUrl(DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT)
+        return emitError(
+          'DAEMON_UNAVAILABLE',
+          `Magic Memory daemon at ${targetDisplay} is unreachable (${probe.reason}).`,
+          'Run "magic-memory daemon start" or load the LaunchAgent first.',
+          1,
+          cliEnv,
+          effectiveDbPath,
+        )
+      }
+
+      const consoleUrl = `${probe.url.replace(/\/+$/, '')}/`
+      const token = probe.token.trim()
+      const tokenConfigured = token.length > 0
+      const authenticatedUrl = tokenConfigured
+        ? `${consoleUrl}?token=${encodeURIComponent(token)}`
+        : consoleUrl
+      const pid = typeof probe.health.pid === 'number' ? probe.health.pid : (probe.state?.pid ?? null)
+      const shouldOpen = !flagBool(flags, 'no-open')
+      const printUrl = flagBool(flags, 'print-url')
+
+      if (shouldOpen) {
+        openUrlInBrowser(authenticatedUrl)
+      }
+
+      const logsDir = resolveEngineLogsDir(effectiveDbPath, cliEnv)
+      if (logsDir) {
+        writeStructuredLog(
+          {
+            level: 'info',
+            component: 'cli',
+            target: 'cli',
+            message: shouldOpen
+              ? `Opened Magic Memory Web Console at ${consoleUrl}`
+              : `Resolved Magic Memory Web Console at ${consoleUrl}`,
+            data: {
+              url: consoleUrl,
+              opened: shouldOpen,
+              daemonRunning: true,
+              pid,
+              tokenConfigured,
+            },
+          },
+          { env: cliEnv, logsDir, emitStderr: false },
+        )
+      }
+
+      const payload = {
+        url: consoleUrl,
+        opened: shouldOpen,
+        daemonRunning: true,
+        pid,
+        tokenConfigured,
+      }
+      const humanText = printUrl
+        ? authenticatedUrl
+        : shouldOpen
+          ? `Opened Magic Memory Web Console at ${consoleUrl}`
+          : `Magic Memory Web Console is available at ${consoleUrl}`
+      emitSuccess(payload, humanText)
+      return 0
+    }
+
     if (cmd === 'status') {
       return await withEngine(effectiveDbPath, cliEnv, async engine => {
         const snapshot = await collectRuntimeStatus(engine, {

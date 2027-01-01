@@ -47,9 +47,10 @@ Magic Memory 遵循 AI-First 可操作与可自诊断标准，Agent 可通过 CL
 全部核心命令支持 `--json`（stdout 仅输出单个 JSON 信封 `{"ok":true,"data":...}` 或 `{"ok":false,"error":{"code","message","hint"}}`，退出码：`0` 成功、`1` 领域/运行时错误、`2` 参数/用法错误）及 `--profile <dir>`（或 `MAGIC_MEMORY_PROFILE`）全量隔离：
 
 ```bash
-# 健康自检、运行态快照、结构化日志与脱敏离线诊断包
+# 健康自检、运行态快照、Web 控制台状态、结构化日志与脱敏离线诊断包
 node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" doctor --json
 node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" status --json
+node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" ui --no-open --json
 node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" logs --lines 50 --json
 node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" debug-bundle --out /tmp/mm-debug.zip --json
 
@@ -137,6 +138,9 @@ pnpm run install:dsh-local
 ```bash
 # 按需前台启动（Streamable HTTP MCP + Web 控制台 http://127.0.0.1:19456）
 pnpm run daemon:start
+
+# 一键在默认浏览器打开已认证的 Web 控制台（默认与 --json 均不打印原始 token，仅 --print-url 显式输出）
+node packages/daemon/dist/cli.mjs ui
 
 # 预览 macOS LaunchAgent plist 与 launchctl 命令（默认 dry-run）
 pnpm run daemon:install-launchd

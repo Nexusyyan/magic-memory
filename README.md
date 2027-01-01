@@ -52,9 +52,10 @@ Magic Memory is designed to be **agent-operable and agent-debuggable** over both
 Every command accepts `--json` (emitting a single stdout envelope `{"ok":true,"data":...}` or `{"ok":false,"error":{"code","message","hint"}}` with exit codes `0` ok, `1` domain error, `2` usage error) and `--profile <dir>` (or `MAGIC_MEMORY_PROFILE`) for complete isolation of DB, config, token, `daemon.json`, logs, and hook socket:
 
 ```bash
-# Health check, runtime status, recent JSONL logs, and redacted offline debug bundle
+# Health check, runtime status, Web Console launcher, recent JSONL logs, and redacted offline debug bundle
 node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" doctor --json
 node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" status --json
+node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" ui --no-open --json
 node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" logs --lines 50 --json
 node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" debug-bundle --out /tmp/mm-debug.zip --json
 
@@ -142,6 +143,9 @@ pnpm run install:dsh-local
 ```bash
 # Run on demand (Streamable HTTP MCP + Web UI at http://127.0.0.1:19456)
 pnpm run daemon:start
+
+# Open the authenticated Web Console in your default browser (token is never printed unless --print-url is passed)
+node packages/daemon/dist/cli.mjs ui
 
 # Preview macOS LaunchAgent plist & exact launchctl command (dry-run by default; never loads automatically)
 pnpm run daemon:install-launchd
