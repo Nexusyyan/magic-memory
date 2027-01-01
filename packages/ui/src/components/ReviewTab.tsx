@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ALL_PROJECTS_SCOPE,
   GLOBAL_PROJECT_ID,
@@ -7,6 +7,7 @@ import {
   type BaselinePreviewItem,
   type BaselinePreviewSectionSummary,
   type ConflictResolutionAction,
+  type MagicMemoryOverview,
   type MemoryCategory,
   type MemoryRecord,
   type ProjectRecord,
@@ -43,6 +44,9 @@ export interface ReviewTabProps {
   onMutated: () => void
   onError: (msg: string) => void
   onNotice: (msg: string) => void
+  variant?: 'sidebar' | 'page'
+  overview?: MagicMemoryOverview | null
+  onNavigateTab?: (tab: 'memories' | 'review' | 'episodes' | 'ops' | 'settings') => void
 }
 
 type ReviewViewMode = 'inbox' | 'baseline'
@@ -95,6 +99,9 @@ export function ReviewTab({
   onMutated,
   onError,
   onNotice,
+  variant = 'sidebar',
+  overview = null,
+  onNavigateTab,
 }: ReviewTabProps): React.ReactElement {
   const [view, setView] = useState<ReviewViewMode>('inbox')
   const [bucket, setBucket] = useState<ReviewBucket>('all')
@@ -132,7 +139,10 @@ export function ReviewTab({
   const { data: baselineData, loading: baselineLoading } = useAsyncData(
     signal => api.previewBaseline({ projectId }, signal),
     [api, projectId, refreshToken],
-    { enabled: view === 'baseline' && projectId.length > 0, onError },
+    {
+      enabled: projectId.length > 0 && (view === 'baseline' || variant === 'page'),
+      onError: view === 'baseline' ? onError : undefined,
+    },
   )
 
   const items = queueData?.items ?? []
@@ -855,6 +865,195 @@ export function ReviewTab({
     ? [...baselineData.droppedUserProfile, ...baselineData.droppedProjectMemories]
     : []
 
+  const railPreviewItems = useMemo(() => {
+    if (!baselineData) return []
+    const globalPick = baselineData.userProfile.slice(0, 2)
+    const projectPick = baselineData.projectMemories.slice(0, 2)
+    const combined = [...globalPick, ...projectPick]
+    if (combined.length < 4) {
+      const remainingGlobal = baselineData.userProfile.slice(globalPick.length)
+      const remainingProject = baselineData.projectMemories.slice(projectPick.length)
+      combined.push(...remainingGlobal, ...remainingProject)
+    }
+    return combined.slice(0, 4)
+  }, [baselineData])
+
+  const totalBaselineIncluded = baselineData
+    ? baselineData.userProfile.length + baselineData.projectMemories.length
+    : 0
+  const approvedTotal = overview
+    ? overview.activeMemoryCount + overview.globalProfileCount
+    : baselineData
+      ? baselineData.userProfileBudget.eligibleCount + baselineData.projectBudget.eligibleCount
+      : 0
+
+  const renderBaselineRail = () => {
+    if (baselineLoading && !baselineData) {
+      return (
+        <aside className="dmm-review-rail" data-testid="review-baseline-rail" aria-label={t('review.railBudgetTitle')}>
+          <div className="dmm-rail-card">
+            <span className="dmm-meta">{t('header.loading')}</span>
+          </div>
+        </aside>
+      )
+    }
+
+    if (!baselineData) return null
+
+    const globalSummary = baselineData.userProfileBudget
+    const projectSummary = baselineData.projectBudget
+    const globalState = getBudgetMeterState(globalSummary)
+    const projectState = getBudgetMeterState(projectSummary)
+
+    return (
+      <aside className="dmm-review-rail" data-testid="review-baseline-rail" aria-label={t('review.railBudgetTitle')}>
+        <section className="dmm-rail-card" data-testid="review-rail-budget-card">
+          <div className="dmm-rail-card-head">
+            <span className="dmm-rail-card-title">{t('review.railBudgetTitle')}</span>
+            {totalTruncatedOrDropped > 0 ? (
+              <span className="dmm-badge dmm-badge-warn" data-testid="review-rail-budget-status">
+                {t('review.railTruncatedCount', { count: totalTruncatedOrDropped })}
+              </span>
+            ) : (
+              <span className="dmm-badge dmm-badge-ok" data-testid="review-rail-budget-status">
+                {t('review.railZeroTruncation')}
+              </span>
+            )}
+          </div>
+
+          <div className="dmm-rail-meter-block" data-testid="review-rail-budget-global">
+            <div className="dmm-rail-meter-row">
+              <span className="dmm-rail-meter-label">
+                {t('review.railBudgetGlobalShort', {
+                  included: globalSummary.includedCount,
+                  eligible: globalSummary.eligibleCount,
+                })}
+              </span>
+              <span className="dmm-rail-meter-val">
+                {t('review.railBudgetTokensShort', {
+                  used: globalSummary.usedTokens,
+                  budget: globalSummary.budgetTokens,
+                })}
+              </span>
+            </div>
+            <progress
+              className="dmm-budget-meter"
+              max={Math.max(1, globalSummary.budgetTokens)}
+              value={Math.min(globalSummary.usedTokens, Math.max(1, globalSummary.budgetTokens))}
+              data-state={globalState}
+              aria-label={`${t('review.budgetGlobalLabel')} ${globalSummary.usedTokens} / ${globalSummary.budgetTokens}`}
+            />
+          </div>
+
+          {projectId !== GLOBAL_PROJECT_ID && (
+            <div className="dmm-rail-meter-block" data-testid="review-rail-budget-project">
+              <div className="dmm-rail-meter-row">
+                <span className="dmm-rail-meter-label" title={activeProjectDisplay}>
+                  {t('review.railBudgetProjectShort', {
+                    project: activeProjectDisplay,
+                    included: projectSummary.includedCount,
+                    eligible: projectSummary.eligibleCount,
+                  })}
+                </span>
+                <span className="dmm-rail-meter-val">
+                  {t('review.railBudgetTokensShort', {
+                    used: projectSummary.usedTokens,
+                    budget: projectSummary.budgetTokens,
+                  })}
+                </span>
+              </div>
+              <progress
+                className="dmm-budget-meter"
+                max={Math.max(1, projectSummary.budgetTokens)}
+                value={Math.min(projectSummary.usedTokens, Math.max(1, projectSummary.budgetTokens))}
+                data-state={projectState}
+                aria-label={`${t('review.budgetProjectLabel')} ${projectSummary.usedTokens} / ${projectSummary.budgetTokens}`}
+              />
+            </div>
+          )}
+        </section>
+
+        <section className="dmm-rail-card" data-testid="review-rail-preview-card">
+          <div className="dmm-rail-card-head">
+            <span className="dmm-rail-card-title">{t('review.railPreviewTitle')}</span>
+            <span className="dmm-rail-meta-mono">
+              {t('review.railPreviewMeta', {
+                count: totalBaselineIncluded,
+                tokens: baselineData.totalEstimatedTokens,
+              })}
+            </span>
+          </div>
+
+          {railPreviewItems.length === 0 ? (
+            <p className="dmm-meta" style={{ margin: 0 }}>{t('review.railEmptyPreview')}</p>
+          ) : (
+            <div className="dmm-rail-preview-list">
+              {railPreviewItems.map(item => {
+                const mem = item.memory
+                const isGlobalItem = item.section === 'user-profile'
+                return (
+                  <div
+                    key={mem.id}
+                    className="dmm-rail-preview-item"
+                    data-truncated={item.truncated || undefined}
+                    data-testid={`review-rail-item-${mem.id}`}
+                  >
+                    <div className="dmm-rail-preview-head">
+                      <span className="dmm-rail-preview-tag" data-global={isGlobalItem || undefined}>
+                        {`#${mem.id} \u00b7 ${isGlobalItem ? t('review.railGlobalTag') : getCategoryLabel(t, mem.category)}${mem.pinned ? ` \u00b7 ${t('review.railPinTag')}` : ''}`}
+                      </span>
+                      <span className="dmm-rail-meta-mono">{t('review.baselineTokenTag', { tokens: item.estimatedTokens })}</span>
+                    </div>
+                    <div className="dmm-rail-preview-text">{mem.content}</div>
+                    <div className="dmm-rail-preview-actions">
+                      <button
+                        type="button"
+                        className="dmm-btn dmm-btn-ghost dmm-btn-xs"
+                        disabled={busyKey !== null}
+                        data-testid={`review-rail-demote-${mem.id}`}
+                        onClick={() => handleDemote([mem.id], mem)}
+                      >
+                        {t('review.baselineDemote')}
+                      </button>
+                      <button
+                        type="button"
+                        className="dmm-btn dmm-btn-ghost dmm-btn-xs"
+                        disabled={busyKey !== null}
+                        data-testid={`review-rail-edit-${mem.id}`}
+                        onClick={() => setBaselineEditor({
+                          id: mem.id,
+                          projectId: mem.projectId,
+                          scope: mem.scope,
+                          category: mem.category,
+                          importance: mem.importance,
+                          pinned: mem.pinned,
+                          content: mem.content,
+                        })}
+                      >
+                        {t('memories.edit')}
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+
+          <button
+            type="button"
+            className="dmm-btn dmm-btn-sm dmm-rail-expand-btn"
+            data-testid="review-rail-expand-baseline"
+            onClick={() => setView('baseline')}
+          >
+            {t('review.railExpandBaseline')}
+          </button>
+        </section>
+      </aside>
+    )
+  }
+
+  const isAllCaughtUpEmpty = items.length === 0 && counts.all === 0 && filterProjectId === ALL_PROJECTS_SCOPE
+
   const baselineModalEffectiveCat: MemoryCategory | null = baselineEditor
     ? (baselineEditor.scope === 'global' ? 'USER_PROFILE' : baselineEditor.category)
     : null
@@ -862,44 +1061,48 @@ export function ReviewTab({
   const baselineModalLen = baselineEditor ? baselineEditor.content.trim().length : 0
   const baselineModalOver = baselineModalLen > baselineModalMaxChars
 
+  const renderToolbar = () => (
+    <div className="dmm-review-toolbar">
+      <Segmented
+        ariaLabel={t('review.viewAria')}
+        testId="review-view-toggle"
+        value={view}
+        options={[
+          { value: 'inbox', label: t('review.viewInbox') },
+          { value: 'baseline', label: t('review.viewBaseline') },
+        ]}
+        onChange={setView}
+      />
+
+      {view === 'inbox' ? (
+        <div className="dmm-review-filters">
+          <select
+            name="reviewProject"
+            className="dmm-select dmm-select-compact"
+            aria-label={t('review.projectFilterAria')}
+            data-testid="review-project-filter"
+            value={filterProjectId}
+            onChange={e => setFilterProjectId(e.target.value)}
+          >
+            <option value={ALL_PROJECTS_SCOPE}>{t('review.allProjects')}</option>
+            {projects.map(p => (
+              <option key={p.projectId} value={p.projectId}>
+                {p.displayName}
+              </option>
+            ))}
+          </select>
+        </div>
+      ) : (
+        <span className="dmm-badge">
+          {t('review.baselineProjectHint', { project: activeProjectDisplay })}
+        </span>
+      )}
+    </div>
+  )
+
   return (
     <div className="dmm-stack" data-testid="review-tab">
-      <div className="dmm-review-toolbar">
-        <Segmented
-          ariaLabel={t('review.viewAria')}
-          testId="review-view-toggle"
-          value={view}
-          options={[
-            { value: 'inbox', label: t('review.viewInbox') },
-            { value: 'baseline', label: t('review.viewBaseline') },
-          ]}
-          onChange={setView}
-        />
-
-        {view === 'inbox' ? (
-          <div className="dmm-review-filters">
-            <select
-              name="reviewProject"
-              className="dmm-select dmm-select-compact"
-              aria-label={t('review.projectFilterAria')}
-              data-testid="review-project-filter"
-              value={filterProjectId}
-              onChange={e => setFilterProjectId(e.target.value)}
-            >
-              <option value={ALL_PROJECTS_SCOPE}>{t('review.allProjects')}</option>
-              {projects.map(p => (
-                <option key={p.projectId} value={p.projectId}>
-                  {p.displayName}
-                </option>
-              ))}
-            </select>
-          </div>
-        ) : (
-          <span className="dmm-badge">
-            {t('review.baselineProjectHint', { project: activeProjectDisplay })}
-          </span>
-        )}
-      </div>
+      {view === 'baseline' && renderToolbar()}
 
       {undoState && (
         <div className="dmm-review-undo-bar" data-testid="review-undo-bar" role="status">
@@ -928,134 +1131,188 @@ export function ReviewTab({
       )}
 
       {view === 'inbox' ? (
-        <div className="dmm-stack" data-testid="review-inbox-view">
-          <div className="dmm-filter-strip">
-            <div className="dmm-chips" role="group" aria-label={t('review.bucketAria')} data-testid="review-bucket-chips">
-              {([
-                { key: 'all', label: t('review.bucket.all'), count: counts.all },
-                { key: 'pending', label: t('review.bucket.pending'), count: counts.pending },
-                { key: 'proposals', label: t('review.bucket.proposals'), count: counts.proposals },
-                { key: 'issues', label: t('review.bucket.issues'), count: counts.issues },
-              ] as const).map(item => (
-                <button
-                  key={item.key}
-                  type="button"
-                  className="dmm-chip"
-                  data-active={bucket === item.key}
-                  data-testid={`review-bucket-${item.key}`}
-                  aria-pressed={bucket === item.key}
-                  onClick={() => setBucket(item.key)}
-                >
-                  <span>{item.label}</span>
-                  <span className="dmm-tab-count">{item.count}</span>
-                </button>
-              ))}
+        <div
+          className={variant === 'page' ? 'dmm-review-workbench' : 'dmm-stack'}
+          data-testid={variant === 'page' ? 'review-workbench-split' : undefined}
+        >
+          <div className="dmm-stack dmm-review-main" data-testid="review-inbox-view">
+            {renderToolbar()}
+            <div className="dmm-filter-strip">
+              <div className="dmm-chips" role="group" aria-label={t('review.bucketAria')} data-testid="review-bucket-chips">
+                {([
+                  { key: 'all', label: t('review.bucket.all'), count: counts.all },
+                  { key: 'pending', label: t('review.bucket.pending'), count: counts.pending },
+                  { key: 'proposals', label: t('review.bucket.proposals'), count: counts.proposals },
+                  { key: 'issues', label: t('review.bucket.issues'), count: counts.issues },
+                ] as const).map(item => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    className="dmm-chip"
+                    data-active={bucket === item.key}
+                    data-testid={`review-bucket-${item.key}`}
+                    aria-pressed={bucket === item.key}
+                    onClick={() => setBucket(item.key)}
+                  >
+                    <span>{item.label}</span>
+                    <span className="dmm-tab-count">{item.count}</span>
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
 
-          {items.length > 0 && (
-            <>
-              <div
-                className="dmm-review-batch-bar"
-                role="toolbar"
-                aria-label={t('review.batchBarAria')}
-                data-has-selection={selectedIds.length > 0 || undefined}
-                data-testid="review-batch-bar"
-              >
-                <div className="dmm-review-batch-left">
-                  <label className="dmm-checkbox">
-                    <input
-                      type="checkbox"
-                      checked={allSelected}
-                      data-testid="review-select-all"
-                      onChange={toggleSelectAll}
-                    />
-                    <span>{t('review.selectAll')}</span>
-                  </label>
-                  <span className="dmm-meta">
-                    {selectedIds.length > 0
-                      ? t('review.selectedCount', { count: selectedIds.length })
-                      : t('review.batchBarHint')}
-                  </span>
-                  {selectedIds.length > 0 && (
+            {items.length > 0 && (
+              <>
+                <div
+                  className="dmm-review-batch-bar"
+                  role="toolbar"
+                  aria-label={t('review.batchBarAria')}
+                  data-has-selection={selectedIds.length > 0 || undefined}
+                  data-testid="review-batch-bar"
+                >
+                  <div className="dmm-review-batch-left">
+                    <label className="dmm-checkbox">
+                      <input
+                        type="checkbox"
+                        checked={allSelected}
+                        data-testid="review-select-all"
+                        onChange={toggleSelectAll}
+                      />
+                      <span>{t('review.selectAll')}</span>
+                    </label>
+                    <span className="dmm-meta">
+                      {selectedIds.length > 0
+                        ? t('review.selectedCount', { count: selectedIds.length })
+                        : t('review.batchBarHint')}
+                    </span>
+                    {selectedIds.length > 0 && (
+                      <button
+                        type="button"
+                        className="dmm-btn dmm-btn-ghost dmm-btn-sm"
+                        onClick={() => setSelectedIds([])}
+                      >
+                        {t('review.clearSelection')}
+                      </button>
+                    )}
+                  </div>
+                  <div className="dmm-review-batch-actions">
                     <button
                       type="button"
-                      className="dmm-btn dmm-btn-ghost dmm-btn-sm"
-                      onClick={() => setSelectedIds([])}
+                      className="dmm-btn dmm-btn-sm dmm-btn-ok"
+                      disabled={selectedIds.length === 0 || busyKey !== null}
+                      data-testid="review-batch-approve"
+                      onClick={() => handleApprove(selectedIds)}
                     >
-                      {t('review.clearSelection')}
+                      {t('review.batchApprove', { count: selectedIds.length })}
                     </button>
-                  )}
+                    <button
+                      type="button"
+                      className="dmm-btn dmm-btn-sm"
+                      disabled={selectedIds.length === 0 || busyKey !== null}
+                      data-testid="review-batch-demote"
+                      onClick={() => handleDemote(selectedIds)}
+                    >
+                      {t('review.batchDemote', { count: selectedIds.length })}
+                    </button>
+                    <button
+                      type="button"
+                      className="dmm-btn dmm-btn-sm dmm-btn-danger"
+                      disabled={selectedIds.length === 0 || busyKey !== null}
+                      data-testid="review-batch-reject"
+                      onClick={() => handleReject(selectedIds)}
+                    >
+                      {t('review.batchReject', { count: selectedIds.length })}
+                    </button>
+                  </div>
                 </div>
-                <div className="dmm-review-batch-actions">
-                  <button
-                    type="button"
-                    className="dmm-btn dmm-btn-sm dmm-btn-ok"
-                    disabled={selectedIds.length === 0 || busyKey !== null}
-                    data-testid="review-batch-approve"
-                    onClick={() => handleApprove(selectedIds)}
-                  >
-                    {t('review.batchApprove', { count: selectedIds.length })}
-                  </button>
-                  <button
-                    type="button"
-                    className="dmm-btn dmm-btn-sm"
-                    disabled={selectedIds.length === 0 || busyKey !== null}
-                    data-testid="review-batch-demote"
-                    onClick={() => handleDemote(selectedIds)}
-                  >
-                    {t('review.batchDemote', { count: selectedIds.length })}
-                  </button>
-                  <button
-                    type="button"
-                    className="dmm-btn dmm-btn-sm dmm-btn-danger"
-                    disabled={selectedIds.length === 0 || busyKey !== null}
-                    data-testid="review-batch-reject"
-                    onClick={() => handleReject(selectedIds)}
-                  >
-                    {t('review.batchReject', { count: selectedIds.length })}
-                  </button>
+
+                <div className="dmm-kbd-bar" aria-label={t('review.kbdAria')} data-testid="review-kbd-bar">
+                  <span className="dmm-kbd-item">
+                    <kbd className="dmm-kbd">J</kbd>
+                    <kbd className="dmm-kbd">K</kbd>
+                    <span>{t('review.kbdMove')}</span>
+                  </span>
+                  <span className="dmm-kbd-item">
+                    <kbd className="dmm-kbd">A</kbd>
+                    <span>{t('review.kbdApprove')}</span>
+                  </span>
+                  <span className="dmm-kbd-item">
+                    <kbd className="dmm-kbd">D</kbd>
+                    <span>{t('review.kbdDemote')}</span>
+                  </span>
+                  <span className="dmm-kbd-item">
+                    <kbd className="dmm-kbd">R</kbd>
+                    <span>{t('review.kbdReject')}</span>
+                  </span>
+                </div>
+              </>
+            )}
+
+            {queueLoading && items.length === 0 ? (
+              <div className="dmm-empty"><p className="dmm-empty-desc">{t('header.loading')}</p></div>
+            ) : isAllCaughtUpEmpty ? (
+              <div className="dmm-governance-empty" data-testid="review-inbox-empty">
+                <div className="dmm-governance-hero">
+                  <div className="dmm-governance-check" aria-hidden="true">
+                    <CheckMiniIcon size={18} />
+                  </div>
+                  <h3 className="dmm-empty-title">
+                    {projects.length > 0
+                      ? t('review.allClearTitle', { projects: projects.length })
+                      : t('review.emptyInboxTitle')}
+                  </h3>
+                  <p className="dmm-empty-desc">{t('review.allClearDesc')}</p>
+                  <div className="dmm-governance-actions">
+                    <button
+                      type="button"
+                      className="dmm-btn dmm-btn-primary dmm-btn-sm"
+                      data-testid="review-cta-baseline"
+                      onClick={() => setView('baseline')}
+                    >
+                      {t('review.ctaViewBaseline')}
+                    </button>
+                    {onNavigateTab && (
+                      <button
+                        type="button"
+                        className="dmm-btn dmm-btn-sm"
+                        data-testid="review-cta-memories"
+                        onClick={() => onNavigateTab('memories')}
+                      >
+                        {t('review.ctaBrowseMemories')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="dmm-governance-strip" data-testid="review-governance-strip">
+                  <div className="dmm-governance-stat" data-testid="review-health-approved">
+                    <span className="dmm-governance-stat-label">{t('review.healthApprovedLabel')}</span>
+                    <div className="dmm-governance-stat-row">
+                      <span className="dmm-governance-stat-val">{approvedTotal}</span>
+                      <span className="dmm-governance-stat-sub dmm-governance-stat-ok">{t('review.healthApprovedSub')}</span>
+                    </div>
+                  </div>
+                  <div className="dmm-governance-stat" data-testid="review-health-policy">
+                    <span className="dmm-governance-stat-label">{t('review.healthPolicyLabel')}</span>
+                    <div className="dmm-governance-stat-row">
+                      <span className="dmm-governance-stat-val">{t('review.healthPolicyValue')}</span>
+                      <span className="dmm-governance-stat-sub">{t('review.healthPolicySub')}</span>
+                    </div>
+                  </div>
+                  <div className="dmm-governance-stat" data-testid="review-health-suppressions">
+                    <span className="dmm-governance-stat-label">{t('review.healthSuppressionsLabel')}</span>
+                    <div className="dmm-governance-stat-row">
+                      <span className="dmm-governance-stat-val">{suppressions.length}</span>
+                      <span className="dmm-governance-stat-sub">{t('review.healthSuppressionsSub')}</span>
+                    </div>
+                  </div>
                 </div>
               </div>
-
-              <div className="dmm-kbd-bar" aria-label={t('review.kbdAria')} data-testid="review-kbd-bar">
-                <span className="dmm-kbd-item">
-                  <kbd className="dmm-kbd">J</kbd>
-                  <kbd className="dmm-kbd">K</kbd>
-                  <span>{t('review.kbdMove')}</span>
-                </span>
-                <span className="dmm-kbd-item">
-                  <kbd className="dmm-kbd">A</kbd>
-                  <span>{t('review.kbdApprove')}</span>
-                </span>
-                <span className="dmm-kbd-item">
-                  <kbd className="dmm-kbd">D</kbd>
-                  <span>{t('review.kbdDemote')}</span>
-                </span>
-                <span className="dmm-kbd-item">
-                  <kbd className="dmm-kbd">R</kbd>
-                  <span>{t('review.kbdReject')}</span>
-                </span>
-              </div>
-            </>
-          )}
-
-          {queueLoading && items.length === 0 ? (
-            <div className="dmm-empty"><p className="dmm-empty-desc">{t('header.loading')}</p></div>
-          ) : items.length === 0 ? (
-            <div className="dmm-empty" data-testid="review-inbox-empty">
-              <div className="dmm-empty-icon"><CheckMiniIcon size={18} /></div>
-              <h3 className="dmm-empty-title">
-                {counts.all === 0 && filterProjectId === ALL_PROJECTS_SCOPE
-                  ? t('review.emptyInboxTitle')
-                  : t('review.emptyBucketTitle')}
-              </h3>
-              <p className="dmm-empty-desc">
-                {counts.all === 0 && filterProjectId === ALL_PROJECTS_SCOPE
-                  ? t('review.emptyInboxDesc')
-                  : t('review.emptyBucketDesc')}
-              </p>
-              {(bucket !== 'all' || filterProjectId !== ALL_PROJECTS_SCOPE) && (
+            ) : items.length === 0 ? (
+              <div className="dmm-empty" data-testid="review-inbox-empty">
+                <div className="dmm-empty-icon"><CheckMiniIcon size={18} /></div>
+                <h3 className="dmm-empty-title">{t('review.emptyBucketTitle')}</h3>
+                <p className="dmm-empty-desc">{t('review.emptyBucketDesc')}</p>
                 <button
                   type="button"
                   className="dmm-btn"
@@ -1063,61 +1320,62 @@ export function ReviewTab({
                 >
                   {t('review.showAllBuckets')}
                 </button>
-              )}
-            </div>
-          ) : (
-            <div className="dmm-stack" data-testid="review-inbox-list">
-              {items.map((item, idx) => renderInboxCard(item, idx))}
-            </div>
-          )}
+              </div>
+            ) : (
+              <div className="dmm-stack" data-testid="review-inbox-list">
+                {items.map((item, idx) => renderInboxCard(item, idx))}
+              </div>
+            )}
 
-          <details className="dmm-suppressions-details" data-testid="review-suppressions-details">
-            <summary className="dmm-suppressions-summary">
-              <span className="dmm-suppressions-summary-left">
-                <span>{t('review.suppressionsTitle')}</span>
-              </span>
-              <span className="dmm-tab-count" data-testid="review-suppressions-count">{suppressions.length}</span>
-            </summary>
-            <div className="dmm-suppressions-body">
-              <p className="dmm-section-desc" style={{ margin: 0 }}>{t('review.suppressionsHint')}</p>
-              {suppressions.length === 0 ? (
-                <p className="dmm-meta" style={{ margin: 0 }}>{t('review.suppressionsEmpty')}</p>
-              ) : (
-                suppressions.map(sup => (
-                  <div key={sup.id} className="dmm-suppression-row" data-testid={`suppression-row-${sup.id}`}>
-                    <div className="dmm-suppression-info">
-                      <div className="dmm-row" style={{ gap: 6 }}>
-                        <span className="dmm-badge">{sup.projectName}</span>
-                        <span className="dmm-cat-tag">
-                          <CategoryDot category={sup.category} />
-                          <span>{getCategoryLabel(t, sup.category)}</span>
-                        </span>
-                        <span className="dmm-id-tag">#{sup.id}</span>
-                      </div>
-                      <div className="dmm-suppression-content">{sup.contentPreview}</div>
-                      <div className="dmm-meta">
-                        {sup.reason && (
-                          <span className="dmm-suppression-reason">
-                            {t('review.suppressionReason', { reason: sup.reason })}
+            <details className="dmm-suppressions-details" data-testid="review-suppressions-details">
+              <summary className="dmm-suppressions-summary">
+                <span className="dmm-suppressions-summary-left">
+                  <span>{t('review.suppressionsTitle')}</span>
+                </span>
+                <span className="dmm-tab-count" data-testid="review-suppressions-count">{suppressions.length}</span>
+              </summary>
+              <div className="dmm-suppressions-body">
+                <p className="dmm-section-desc" style={{ margin: 0 }}>{t('review.suppressionsHint')}</p>
+                {suppressions.length === 0 ? (
+                  <p className="dmm-meta" style={{ margin: 0 }}>{t('review.suppressionsEmpty')}</p>
+                ) : (
+                  suppressions.map(sup => (
+                    <div key={sup.id} className="dmm-suppression-row" data-testid={`suppression-row-${sup.id}`}>
+                      <div className="dmm-suppression-info">
+                        <div className="dmm-row" style={{ gap: 6 }}>
+                          <span className="dmm-badge">{sup.projectName}</span>
+                          <span className="dmm-cat-tag">
+                            <CategoryDot category={sup.category} />
+                            <span>{getCategoryLabel(t, sup.category)}</span>
                           </span>
-                        )}
-                        <span>{t('review.suppressionRejectedAt', { time: formatShortTime(sup.createdAt, t) })}</span>
+                          <span className="dmm-id-tag">#{sup.id}</span>
+                        </div>
+                        <div className="dmm-suppression-content">{sup.contentPreview}</div>
+                        <div className="dmm-meta">
+                          {sup.reason && (
+                            <span className="dmm-suppression-reason">
+                              {t('review.suppressionReason', { reason: sup.reason })}
+                            </span>
+                          )}
+                          <span>{t('review.suppressionRejectedAt', { time: formatShortTime(sup.createdAt, t) })}</span>
+                        </div>
                       </div>
+                      <button
+                        type="button"
+                        className="dmm-btn dmm-btn-sm"
+                        disabled={busyKey !== null}
+                        data-testid={`remove-suppression-${sup.id}`}
+                        onClick={() => handleRemoveSuppression(sup.id)}
+                      >
+                        {t('review.suppressionRemove')}
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      className="dmm-btn dmm-btn-sm"
-                      disabled={busyKey !== null}
-                      data-testid={`remove-suppression-${sup.id}`}
-                      onClick={() => handleRemoveSuppression(sup.id)}
-                    >
-                      {t('review.suppressionRemove')}
-                    </button>
-                  </div>
-                ))
-              )}
-            </div>
-          </details>
+                  ))
+                )}
+              </div>
+            </details>
+          </div>
+          {variant === 'page' && renderBaselineRail()}
         </div>
       ) : (
         <div className="dmm-stack" data-testid="review-baseline-view">

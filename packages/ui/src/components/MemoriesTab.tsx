@@ -43,6 +43,10 @@ export interface MemoriesTabProps {
   onMutated: () => void
   onError: (msg: string) => void
   onNotice: (msg: string) => void
+  hideInlineCreateButton?: boolean
+  openCreateRequested?: boolean
+  onOpenCreateHandled?: () => void
+  bindOpenCreate?: (fn: () => void) => () => void
 }
 
 interface EditorState {
@@ -75,7 +79,18 @@ function renderVerificationStatus(state: string, t: TranslateFn): React.ReactEle
 }
 
 export function MemoriesTab({
-  api, projectId, sessionId, t, refreshToken, onMutated, onError, onNotice,
+  api,
+  projectId,
+  sessionId,
+  t,
+  refreshToken,
+  onMutated,
+  onError,
+  onNotice,
+  hideInlineCreateButton = false,
+  openCreateRequested = false,
+  onOpenCreateHandled,
+  bindOpenCreate,
 }: MemoriesTabProps): React.ReactElement {
   const [scope, setScope] = useState<'all' | 'project' | 'global'>('all')
   const [status, setStatus] = useState<MemoryStatus>('active')
@@ -212,6 +227,20 @@ export function MemoriesTab({
     })
   }
 
+  const openCreateModalRef = useRef(openCreateModal)
+  openCreateModalRef.current = openCreateModal
+
+  useEffect(
+    () => (bindOpenCreate ? bindOpenCreate(() => openCreateModalRef.current()) : undefined),
+    [bindOpenCreate],
+  )
+
+  useEffect(() => {
+    if (!openCreateRequested) return
+    openCreateModalRef.current()
+    onOpenCreateHandled?.()
+  }, [openCreateRequested, onOpenCreateHandled])
+
   const openEditModal = (mem: MemoryRecord) =>
     setEditor({
       mode: 'edit',
@@ -343,7 +372,9 @@ export function MemoriesTab({
                 {t('memories.clear')}
               </button>
             )}
-            <button type="button" className="dmm-btn dmm-btn-primary" onClick={openCreateModal}>+ {t('memories.add')}</button>
+            {!hideInlineCreateButton && (
+              <button type="button" className="dmm-btn dmm-btn-primary" onClick={openCreateModal}>+ {t('memories.add')}</button>
+            )}
           </div>
         </form>
 
