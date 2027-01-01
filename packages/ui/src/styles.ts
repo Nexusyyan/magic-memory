@@ -276,11 +276,13 @@ export const MAGIC_MEMORY_CSS = `
 .dmm-root[data-variant="sidebar"] .dmm-tabs,
 .dmm-root.dmm-sidebar .dmm-tabs { padding: 0 6px; gap: 2px; }
 .dmm-root[data-variant="sidebar"] .dmm-tab,
-.dmm-root.dmm-sidebar .dmm-tab { padding: 7px 6px; font-size: 11.5px; gap: 4px; }
+.dmm-root.dmm-sidebar .dmm-tab { padding: 7px 5px; font-size: 11.5px; gap: 3px; }
 .dmm-root[data-variant="sidebar"] .dmm-tab svg,
 .dmm-root.dmm-sidebar .dmm-tab svg { width: 12px; height: 12px; flex-shrink: 0; }
 .dmm-root[data-variant="sidebar"] .dmm-tab-count,
 .dmm-root.dmm-sidebar .dmm-tab-count { min-width: 16px; line-height: 14px; font-size: 10px; padding: 1px 4px; }
+.dmm-root[data-variant="sidebar"] .dmm-tab .dmm-tab-count:not([data-attention="true"]),
+.dmm-root.dmm-sidebar .dmm-tab .dmm-tab-count:not([data-attention="true"]) { display: none; }
 .dmm-root[data-variant="sidebar"] .dmm-seg-btn,
 .dmm-root.dmm-sidebar .dmm-seg-btn { padding: 3px 6px; font-size: 11px; }
 .dmm-root[data-variant="sidebar"] .dmm-field-row,
@@ -1039,6 +1041,11 @@ progress.dmm-budget-meter::-moz-progress-bar {
   .dmm-review-batch-bar { padding: 8px 10px; }
   .dmm-review-card-actions { gap: 5px; }
   .dmm-kbd-bar { padding: 5px 8px; gap: 4px 8px; font-size: 11px; }
+}
+
+@media (max-width: 480px) {
+  .dmm-tab { padding: 7px 5px; font-size: 11.5px; gap: 3px; }
+  .dmm-tab .dmm-tab-count:not([data-attention="true"]) { display: none; }
 }
 
 @media (max-width: 440px) {

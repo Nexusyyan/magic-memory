@@ -1074,9 +1074,9 @@ export function ReviewTab({
           <details className="dmm-suppressions-details" data-testid="review-suppressions-details">
             <summary className="dmm-suppressions-summary">
               <span className="dmm-suppressions-summary-left">
-                <span>{t('review.suppressionsTitle', { count: suppressions.length })}</span>
+                <span>{t('review.suppressionsTitle')}</span>
               </span>
-              <span className="dmm-tab-count">{suppressions.length}</span>
+              <span className="dmm-tab-count" data-testid="review-suppressions-count">{suppressions.length}</span>
             </summary>
             <div className="dmm-suppressions-body">
               <p className="dmm-section-desc" style={{ margin: 0 }}>{t('review.suppressionsHint')}</p>

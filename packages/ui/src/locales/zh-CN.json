@@ -241,7 +241,7 @@
   "review.emptyBucketTitle": "当前分桶暂无待审项",
   "review.emptyBucketDesc": "可切换回「全部」分桶或「全部项目」查看其他待审条目。",
   "review.showAllBuckets": "查看全部",
-  "review.suppressionsTitle": "已抑制列表（{count}）",
+  "review.suppressionsTitle": "已抑制列表",
   "review.suppressionsHint": "人工拒绝的记忆会保留为语义防复活墓碑，防止后台提取器换句重复写入。",
   "review.suppressionsEmpty": "当前没有生效中的人工拒绝抑制记录。",
   "review.suppressionRemove": "解除抑制",

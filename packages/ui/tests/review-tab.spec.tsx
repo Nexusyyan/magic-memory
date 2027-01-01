@@ -163,6 +163,9 @@ describe('@magic-memory/ui - 5th Review Tab, Human Approval Gate & Baseline Surf
       await waitFor(() => expect(screen.getByTestId('review-inbox-empty')).toBeTruthy())
 
       const suppressionsDetails = screen.getByTestId('review-suppressions-details') as HTMLDetailsElement
+      const suppressionsSummary = suppressionsDetails.querySelector('summary')!
+      expect(suppressionsSummary.textContent?.replace(/\s+/g, ' ').trim()).toBe('Suppressions1')
+      expect(screen.getByTestId('review-suppressions-count').textContent).toBe('1')
       suppressionsDetails.open = true
       await waitFor(() => {
         expect(within(suppressionsDetails).getByText(/Do not re-add/)).toBeTruthy()
@@ -533,6 +536,8 @@ describe('@magic-memory/ui - 5th Review Tab, Human Approval Gate & Baseline Surf
       '.dmm-char-meter',
       '.dmm-approval-badge',
       '.dmm-suppressions-details',
+      '.dmm-tab .dmm-tab-count:not([data-attention="true"])',
+      '@media (max-width: 480px)',
     ]) {
       expect(MAGIC_MEMORY_CSS).toContain(selector)
     }

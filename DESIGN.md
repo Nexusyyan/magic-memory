@@ -188,8 +188,8 @@ Used exclusively on compact monospace provenance badges (`.dmm-harness-badge`), 
 
 - **Two Responsive Variants**:
   - `variant="page"` (`.dmm-page .dmm-root`): centered `max-width: 960px`, padding `20px 28px 0`, 4-column Ops stat grid, multi-column Dreamer grid, 2-column form, conflict-comparison, proposal-diff (`.dmm-proposal-diff`), and dual Baseline Token Budget (`.dmm-budget-grid`) grids.
-  - `variant="sidebar"` (`.dmm-root[data-variant="sidebar"]`): narrow pane layout (`< 820px` in AGY MCP App or DSH right sidebar); collapses search bar, field rows, conflict comparisons, proposal diffs, and budget meters to single column; tightens tab padding and badge sizes so all 5 tabs fit cleanly without clipping.
-- **Breakpoints**: `680px` (collapses page stat grid to 2 columns and Dreamer, form, conflict-compare, proposal-diff, and budget grids to 1 column), `520px` (stacks search bar & compacts modals/timeline/batch bars), `440px` (tightens header & body padding to `10px`).
+  - `variant="sidebar"` (`.dmm-root[data-variant="sidebar"]`): narrow pane layout (`< 820px` in AGY MCP App or DSH right sidebar); collapses search bar, field rows, conflict comparisons, proposal diffs, and budget meters to single column; tightens tab padding (`7px 5px`, `gap: 3px`) and hides passive tab count pills (`.dmm-tab .dmm-tab-count:not([data-attention="true"])`) while keeping the `Review` amber attention badge visible so all 5 tabs fit cleanly on one row without clipping.
+- **Breakpoints**: `680px` (collapses page stat grid to 2 columns and Dreamer, form, conflict-compare, proposal-diff, and budget grids to 1 column), `520px` (stacks search bar & compacts modals/timeline/batch bars), `480px` (tightens 5-tab spacing and hides passive nav tab counts while keeping the `Review` attention badge so `Settings` never clips at `390px`), `440px` (tightens header & body padding to `10px`).
 - **Scroll Discipline**: Outer shell stays flex column (`height: 100%; min-height: 0`); only `.dmm-body` and modal interiors scroll vertically (`overflow-x: hidden`).
 
 ## Elevation & Depth

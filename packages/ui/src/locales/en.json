@@ -241,7 +241,7 @@
   "review.emptyBucketTitle": "Nothing in this bucket",
   "review.emptyBucketDesc": "Switch back to All buckets or All Projects to inspect other items.",
   "review.showAllBuckets": "Show All",
-  "review.suppressionsTitle": "Suppressions ({count})",
+  "review.suppressionsTitle": "Suppressions",
   "review.suppressionsHint": "Human-rejected facts kept as semantic tombstones so background extractors do not re-record them.",
   "review.suppressionsEmpty": "No active human-rejection suppressions.",
   "review.suppressionRemove": "Remove Suppression",
