@@ -129,9 +129,9 @@ describe('Schema v5 migration & atomic memory_revisions ledger', () => {
     raw.close()
 
     const engine = makeEngine(dbPath)
-    expect(LATEST_SUPPORTED_VERSION).toBe(6)
-    expect(engine.storage.schemaVersion).toBe(6)
-    expect(engine.storage.getCurrentSchemaVersion()).toBe(6)
+    expect(LATEST_SUPPORTED_VERSION).toBe(7)
+    expect(engine.storage.schemaVersion).toBe(7)
+    expect(engine.storage.getCurrentSchemaVersion()).toBe(7)
 
     const indexes = engine.storage.db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
@@ -139,19 +139,37 @@ describe('Schema v5 migration & atomic memory_revisions ledger', () => {
       .map(r => String(r['name']))
     expect(indexes).toContain('idx_memory_revisions_mem')
     expect(indexes).toContain('idx_memory_revisions_project_time')
+    expect(indexes).toContain('idx_memories_approval')
+    expect(indexes).toContain('idx_memories_proposal')
 
     const legacy = engine.getMemory(1)!
     expect(legacy.content).toBe('Original v4 memory content before upgrade.')
+    expect(legacy.approvalState).toBe('approved')
+    expect(legacy.approvedBy).toBe('migration')
     expect(legacy.conflictWithId).toBeNull()
     expect(legacy.conflictReason).toBeNull()
     expect(engine.listMemoryRevisions(1)).toHaveLength(0)
 
-    engine.updateMemory({
+    // Direct dreamer update on migration-approved memory #1 is refused; agent edit resets to pending and records revision
+    expect(() => engine.updateMemory({
       id: 1,
       projectId: 'git:v4proj0000000001',
       content: 'Dreamer rewritten v5 memory content.',
       actor: {
         actorKind: 'dreamer',
+        actorHarness: 'agy',
+        actorModel: 'agy-acp/gemini-helium-high',
+        dreamRunId: 42,
+        reason: 'curate rewrite',
+      },
+    })).toThrow(/Refused direct dreamer update on human-approved/i)
+
+    engine.updateMemory({
+      id: 1,
+      projectId: 'git:v4proj0000000001',
+      content: 'Agent rewritten v5 memory content.',
+      actor: {
+        actorKind: 'agent',
         actorHarness: 'agy',
         actorModel: 'agy-acp/gemini-helium-high',
         dreamRunId: 42,
@@ -164,8 +182,8 @@ describe('Schema v5 migration & atomic memory_revisions ledger', () => {
     expect(revs[0]!.version).toBe(1)
     expect(revs[0]!.op).toBe('update')
     expect(revs[0]!.prevContent).toBe('Original v4 memory content before upgrade.')
-    expect(revs[0]!.nextContent).toBe('Dreamer rewritten v5 memory content.')
-    expect(revs[0]!.actorKind).toBe('dreamer')
+    expect(revs[0]!.nextContent).toBe('Agent rewritten v5 memory content.')
+    expect(revs[0]!.actorKind).toBe('agent')
     expect(revs[0]!.actorModel).toBe('agy-acp/gemini-helium-high')
     expect(revs[0]!.dreamRunId).toBe(42)
 
@@ -280,7 +298,7 @@ describe('Schema v5 migration & atomic memory_revisions ledger', () => {
       sourceIds: [memB.id],
       mergedContent: 'Use BEGIN IMMEDIATE WAL transactions with busy_timeout=5000ms for all SQLite writes.',
       actor: {
-        actorKind: 'dreamer',
+        actorKind: 'agent',
         actorHarness: 'agy',
         actorModel: 'http/gpt-4.1',
         reason: 'consolidate sqlite constraints',

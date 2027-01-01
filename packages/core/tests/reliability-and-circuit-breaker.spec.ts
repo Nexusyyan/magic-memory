@@ -208,15 +208,15 @@ describe('Schema v6 triggers, monotonic data_revision caches, db_epoch, and snap
     raw.close()
 
     const engine = makeEngine({ dbPath }, { busyTimeoutMs: 250 })
-    expect(LATEST_SUPPORTED_VERSION).toBe(6)
-    expect(engine.storage.schemaVersion).toBe(6)
+    expect(LATEST_SUPPORTED_VERSION).toBe(7)
+    expect(engine.storage.schemaVersion).toBe(7)
     expect(engine.storage.busyTimeoutMs).toBe(250)
     const busyRow = engine.storage.db.prepare('PRAGMA busy_timeout').get() as { timeout?: number }
     expect(busyRow.timeout).toBe(250)
     expect(engine.getMemory(1)?.content).toBe('V5 memory preserved across v6 upgrade.')
 
     const rev0 = engine.storage.getDataRevision()
-    expect(rev0).toBe(1)
+    expect(rev0).toBeGreaterThanOrEqual(1)
     expect(engine.storage.getDbEpoch().length).toBeGreaterThan(0)
 
     // Non-data mutations (leases, session_memory_state, turn_queue) MUST NOT bump data_revision

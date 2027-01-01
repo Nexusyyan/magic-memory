@@ -17,6 +17,13 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { INTERNAL_CONFIG, type ResolvedConfig } from '../config.js'
 import type { MemoryEngine } from '../engine/memory-engine.js'
+import {
+  IDEAL_MEMORY_MAX_CHARS,
+  IDEAL_MEMORY_MIN_CHARS,
+  RULE_MEMORY_MAX_CHARS,
+  TOPOLOGY_MEMORY_MAX_CHARS,
+  validateMemoryPolicy,
+} from '../engine/memory-policy.js'
 import type { AuxiliaryLlmAdapter } from '../llm/adapter.js'
 import { resolveAuditLlmRoute } from '../llm/agy-acp-adapter.js'
 import { appendDecisionEventLog } from '../search/decision.js'
@@ -103,9 +110,11 @@ export type ClaimSafetyVerdict =
 
 /**
  * Host-side claim-safety guardrail:
+ * - Hard-blocks direct `update`, `archive`, or `merge` on human-approved memories (`approvalState === 'approved'`).
  * - Refuses auto-archiving `PROJECT_RULES` or `pinned` memories.
- * - Refuses merging any `PROJECT_RULES` or `pinned` memory as a superseded source,
+ * - Refuses merging any `PROJECT_RULES`, `pinned`, or `approved` memory as a superseded source,
  *   and refuses >50% shrink of the target memory during merge when target length >= 20.
+ * - Enforces hard atomic category length caps (280/400), anti-bundling, and anti-pollution on update/merge outputs.
  * - Refuses updates that shrink text by >50% unless explicitly marked `consolidation: true`.
  */
 export function evaluateClaimSafety(
@@ -113,6 +122,12 @@ export function evaluateClaimSafety(
   verdict: ClaimSafetyVerdict,
 ): { readonly allowed: true } | { readonly allowed: false; readonly reason: string } {
   if (verdict.action === 'verified') return { allowed: true }
+  if (memory.approvalState === 'approved') {
+    return {
+      allowed: false,
+      reason: `Refused direct automated ${verdict.action} on human-approved memory #${memory.id}; submit a non-destructive proposal instead`,
+    }
+  }
   if (verdict.action === 'archive') {
     if (memory.category === 'PROJECT_RULES' || memory.pinned) {
       return { allowed: false, reason: `Refused to auto-archive ${memory.pinned ? 'pinned' : 'PROJECT_RULES'} memory #${memory.id}` }
@@ -126,12 +141,27 @@ export function evaluateClaimSafety(
       return { allowed: false, reason: `Refused merge without source memories for memory #${memory.id}` }
     }
     for (const src of verdict.sources) {
+      if (src.approvalState === 'approved') {
+        return {
+          allowed: false,
+          reason: `Refused to merge human-approved source memory #${src.id} into #${memory.id}; submit a non-destructive proposal instead`,
+        }
+      }
       if (src.pinned || src.category === 'PROJECT_RULES') {
         return {
           allowed: false,
           reason: `Refused to merge protected ${src.pinned ? 'pinned' : 'PROJECT_RULES'} source memory #${src.id} into #${memory.id}`,
         }
       }
+    }
+    const policy = validateMemoryPolicy({
+      content: next,
+      category: memory.category,
+      actorKind: 'dreamer',
+      label: 'Merged content',
+    })
+    if (!policy.ok) {
+      return { allowed: false, reason: policy.reason ?? `Merged content violated policy on #${memory.id}` }
     }
     if (memory.content.length >= 20 && next.length < Math.floor(memory.content.length * 0.5)) {
       return {
@@ -143,6 +173,15 @@ export function evaluateClaimSafety(
   }
   const next = verdict.newContent?.trim() ?? ''
   if (!next) return { allowed: false, reason: `Refused empty update for memory #${memory.id}` }
+  const policy = validateMemoryPolicy({
+    content: next,
+    category: memory.category,
+    actorKind: 'dreamer',
+    label: 'Updated content',
+  })
+  if (!policy.ok) {
+    return { allowed: false, reason: policy.reason ?? `Updated content violated policy on #${memory.id}` }
+  }
   if (!verdict.consolidation && next.length < Math.floor(memory.content.length * 0.5)) {
     return {
       allowed: false,
@@ -509,15 +548,19 @@ async function runCurateTask(params: Omit<DreamTaskParams, 'taskName'>): Promise
       systemPrompt: [
         `Curate ${isGlobal ? 'global user profile' : 'project'} memories strictly within category ${targetCategory}.`,
         'Consolidate duplicate/overlapping memories, tighten verbose entries, or archive obsolete ones.',
+        `Keep every rewritten or merged memory atomic (${IDEAL_MEMORY_MIN_CHARS}-${IDEAL_MEMORY_MAX_CHARS} chars ideal; hard caps: <= ${RULE_MEMORY_MAX_CHARS} chars for USER_PROFILE/PROJECT_RULES/CONSTRAINTS/NAMING, <= ${TOPOLOGY_MEMORY_MAX_CHARS} chars for ARCHITECTURE/CONFIG_VALUES). NEVER bundle multiple topics with (1)...(2)...(3)... or numbered lists.`,
+        'NEVER keep or synthesize personal aesthetic preferences, prompt templates/styles, LoRA/.safetensors creative weight ratios, one-off experiment/batch-run logs, or tombstones for obsolete/deleted/retired components (archive them instead).',
         scopeGuardLine,
         'Return ONLY valid XML:',
         '<curate>',
-        '  <merge target="10" sources="11,12">Consolidated content</merge>',
-        '  <update id="15" consolidation="false">Tightened content</update>',
+        '  <merge target="10" sources="11,12">Consolidated atomic content</merge>',
+        '  <update id="15" consolidation="false">Tightened atomic content</update>',
         '  <archive id="18">Reason</archive>',
         '</curate>',
       ].join('\n'),
-      userPrompt: chunk.map(m => `<memory id="${m.id}" imp="${m.importance}"${m.pinned ? ' pinned="true"' : ''}>${escapeXmlText(m.content)}</memory>`).join('\n'),
+      userPrompt: chunk
+        .map(m => `<memory id="${m.id}" imp="${m.importance}" approval="${m.approvalState}"${m.pinned ? ' pinned="true"' : ''}>${escapeXmlText(m.content)}</memory>`)
+        .join('\n'),
       maxTokens: INTERNAL_CONFIG.dreamerMaxOutputTokens,
       timeoutMs: config.llm.timeoutMs || INTERNAL_CONFIG.dreamerTimeoutMs,
       purpose: 'magic-memory-dream-curate',
@@ -565,6 +608,47 @@ async function runCurateTask(params: Omit<DreamTaskParams, 'taskName'>): Promise
           liveSources.push(src)
         }
         if (!allSourcesActive) continue
+
+        const touchesApproved =
+          liveTarget.approvalState === 'approved' || liveSources.some(src => src.approvalState === 'approved')
+        if (touchesApproved) {
+          const mergeActor = {
+            actorKind: 'dreamer' as const,
+            actorHarness: engine.defaultHarness,
+            actorModel: modelUsed,
+            reason: `dreamer curate merge proposal in ${targetCategory}`,
+          }
+          if (liveTarget.approvalState === 'approved') {
+            try {
+              engine.proposeMemoryChange({
+                id: liveTarget.id,
+                projectId,
+                op: 'update',
+                content: mergedContent,
+                reason: `dreamer curate merge proposal incorporating ${sourceIds.map(sid => `#${sid}`).join(', ')}`,
+                allowGlobalMutation: isGlobal,
+                actor: mergeActor,
+              })
+              applied += 1
+            } catch { /* skip invalid proposal */ }
+          }
+          for (const src of liveSources) {
+            if (src.approvalState !== 'approved') continue
+            try {
+              engine.proposeMemoryChange({
+                id: src.id,
+                projectId,
+                op: 'archive',
+                reason: `duplicate of #${liveTarget.id} (dreamer curate merge proposal)`,
+                allowGlobalMutation: isGlobal,
+                actor: mergeActor,
+              })
+              applied += 1
+            } catch { /* skip invalid proposal */ }
+          }
+          continue
+        }
+
         if (!evaluateClaimSafety(liveTarget, { action: 'merge', sources: liveSources, mergedContent }).allowed) continue
         try {
           engine.mergeMemories({
@@ -591,6 +675,27 @@ async function runCurateTask(params: Omit<DreamTaskParams, 'taskName'>): Promise
         const mem = engine.getMemory(id)
         if (!mem || mem.status !== 'active') continue
         const newContent = unescapeXml(m[2] ?? '')
+        if (!newContent) continue
+        if (mem.approvalState === 'approved') {
+          try {
+            engine.proposeMemoryChange({
+              id,
+              projectId,
+              op: 'update',
+              content: newContent,
+              reason: `dreamer curate refinement in ${targetCategory}`,
+              allowGlobalMutation: isGlobal,
+              actor: {
+                actorKind: 'dreamer',
+                actorHarness: engine.defaultHarness,
+                actorModel: modelUsed,
+                reason: `dreamer curate refinement in ${targetCategory}`,
+              },
+            })
+            applied += 1
+          } catch { /* skip invalid proposal (e.g. >cap, bundled, unchanged) */ }
+          continue
+        }
         // Never allow LLM-emitted consolidation="true" to bypass the >50% shrink guardrail on single updates.
         if (!evaluateClaimSafety(mem, { action: 'update', newContent, consolidation: false }).allowed) continue
         try {
@@ -616,8 +721,28 @@ async function runCurateTask(params: Omit<DreamTaskParams, 'taskName'>): Promise
         if (!byId.has(id) || consumed.has(id)) continue
         const mem = engine.getMemory(id)
         if (!mem || mem.status !== 'active') continue
-        if (!evaluateClaimSafety(mem, { action: 'archive' }).allowed) continue
         const archiveReason = unescapeXml(m[2] ?? '') || 'curated by dreamer'
+        if (mem.approvalState === 'approved') {
+          try {
+            engine.proposeMemoryChange({
+              id,
+              projectId,
+              op: 'archive',
+              reason: archiveReason,
+              allowGlobalMutation: isGlobal,
+              actor: {
+                actorKind: 'dreamer',
+                actorHarness: engine.defaultHarness,
+                actorModel: modelUsed,
+                reason: archiveReason,
+              },
+            })
+            consumed.add(id)
+            applied += 1
+          } catch { /* skip */ }
+          continue
+        }
+        if (!evaluateClaimSafety(mem, { action: 'archive' }).allowed) continue
         engine.archiveMemory(id, projectId, archiveReason, isGlobal, {
           actorKind: 'dreamer',
           actorHarness: engine.defaultHarness,
@@ -717,6 +842,7 @@ function formatAuditBatchMemories(batch: readonly MemoryRecord[]): string {
         `category="${m.category}"`,
         `imp="${m.importance}"`,
         `state="${m.verificationState}"`,
+        `approval="${m.approvalState}"`,
         `source="${m.sourceKind}"`,
         ...(m.pinned ? ['pinned="true"'] : []),
         `created="${created}"`,
@@ -785,8 +911,10 @@ async function runAuditTask(params: Omit<DreamTaskParams, 'taskName'>): Promise<
     '1. Accuracy & Freshness: Is this memory superseded or contradicted by newer memories or recent episodes?',
     '2. Duplicates (same-category OR cross-category): Should it be merged into an existing memory #id?',
     '3. Conflicts: Does it directly contradict another active memory #id?',
-    '4. Scope & Hygiene: Is it ephemeral noise (CI run IDs, test counts, PIDs, /tmp paths, generic boilerplate), leaked secret/public IP, wrong category, or belonging exclusively to a sibling project?',
-    'Safety rules:',
+    '4. Scope & Hygiene: Is it ephemeral noise (CI run IDs, test counts, PIDs, /tmp paths, batch-run PASS/MINOR/FAIL scorecards, generic boilerplate), personal aesthetic preferences, prompt templates/styles, LoRA/.safetensors creative ratios, obsolete/deleted/retired component tombstones, leaked secret/public IP, wrong category, or belonging exclusively to a sibling project?',
+    'Safety & atomic length rules:',
+    `- Every updated or merged memory MUST be atomic (${IDEAL_MEMORY_MIN_CHARS}-${IDEAL_MEMORY_MAX_CHARS} chars ideal; hard caps: <= ${RULE_MEMORY_MAX_CHARS} chars for USER_PROFILE/PROJECT_RULES/CONSTRAINTS/NAMING, <= ${TOPOLOGY_MEMORY_MAX_CHARS} chars for ARCHITECTURE/CONFIG_VALUES). NEVER bundle multiple topics with (1)...(2)...(3)... or numbered lists.`,
+    '- Human-approved memories (approval="approved") are protected: update/archive verdicts become non-destructive proposals for human review instead of directly overwriting live content.',
     '- NEVER archive pinned memories or critical PROJECT_RULES / global safety redlines; if one appears outdated or contradictory, emit action="stale" or action="conflict" instead.',
     '- NEVER archive a durable operational pitfall or cross-tool constraint solely because it references a companion CLI/tool from a sibling project; keep it verified unless it is demonstrably false or obsolete.',
     '- Do NOT mark memories stale solely because a repository folder was renamed when the underlying architecture/rules remain valid.',
@@ -911,6 +1039,54 @@ async function runAuditTask(params: Omit<DreamTaskParams, 'taskName'>): Promise<
           if (!targetId || targetId === live.id || !mergedContent || consumed.has(targetId)) continue
           const target = engine.getMemory(targetId)
           if (!target || target.status !== 'active' || target.projectId !== projectId) continue
+          if (live.approvalState === 'approved' || target.approvalState === 'approved') {
+            const auditActor = {
+              actorKind: 'dreamer' as const,
+              actorHarness: engine.defaultHarness,
+              actorModel: modelUsed,
+              reason: `dreamer audit merge proposal #${live.id} into #${target.id}`,
+            }
+            let proposedAny = false
+            if (target.approvalState === 'approved') {
+              try {
+                const proposedTarget = engine.proposeMemoryChange({
+                  id: target.id,
+                  projectId,
+                  op: 'update',
+                  content: mergedContent,
+                  reason: `dreamer audit merge proposal incorporating #${live.id}`,
+                  allowGlobalMutation: isGlobal,
+                  actor: auditActor,
+                })
+                engine.updateMemoryMetadata(target.id, {
+                  lastVerifiedAt: Math.max(Date.now(), proposedTarget.updatedAt),
+                })
+                proposedAny = true
+              } catch { /* skip invalid proposal */ }
+            }
+            if (live.approvalState === 'approved') {
+              try {
+                const proposedLive = engine.proposeMemoryChange({
+                  id: live.id,
+                  projectId,
+                  op: 'archive',
+                  reason: `duplicate of #${target.id} (dreamer audit merge proposal)`,
+                  allowGlobalMutation: isGlobal,
+                  actor: auditActor,
+                })
+                engine.updateMemoryMetadata(live.id, {
+                  lastVerifiedAt: Math.max(Date.now(), proposedLive.updatedAt),
+                })
+                proposedAny = true
+              } catch { /* skip invalid proposal */ }
+            }
+            if (proposedAny) {
+              consumed.add(live.id)
+              stats.audited += 1
+              stats.updated += 1
+            }
+            continue
+          }
           if (!evaluateClaimSafety(target, { action: 'merge', sources: [live], mergedContent }).allowed) {
             continue
           }
@@ -964,6 +1140,34 @@ async function runAuditTask(params: Omit<DreamTaskParams, 'taskName'>): Promise<
         if (v.action === 'update') {
           const newContent = v.text.trim()
           const nextCategory = !isGlobal && v.category ? v.category : undefined
+          if (!newContent) continue
+          if (live.approvalState === 'approved') {
+            try {
+              const proposed = engine.proposeMemoryChange({
+                id: live.id,
+                projectId,
+                op: 'update',
+                content: newContent,
+                reason: 'dreamer audit update proposal',
+                allowGlobalMutation: isGlobal,
+                actor: {
+                  actorKind: 'dreamer',
+                  actorHarness: engine.defaultHarness,
+                  actorModel: modelUsed,
+                  reason: 'dreamer audit update proposal',
+                },
+              })
+              engine.updateMemoryMetadata(live.id, {
+                lastVerifiedAt: Math.max(Date.now(), proposed.updatedAt),
+              })
+              consumed.add(live.id)
+              stats.audited += 1
+              stats.updated += 1
+            } catch {
+              // Skip invalid/oversized/unchanged proposal
+            }
+            continue
+          }
           // Never allow LLM-emitted consolidation="true" to bypass the >50% shrink guardrail on single updates.
           if (!evaluateClaimSafety(live, { action: 'update', newContent, consolidation: false }).allowed) {
             continue
@@ -1000,6 +1204,31 @@ async function runAuditTask(params: Omit<DreamTaskParams, 'taskName'>): Promise<
         }
 
         if (v.action === 'archive') {
+          if (live.approvalState === 'approved') {
+            const archiveReason = v.text.trim() || 'proposed archive by full memory audit'
+            try {
+              const proposed = engine.proposeMemoryChange({
+                id: live.id,
+                projectId,
+                op: 'archive',
+                reason: archiveReason,
+                allowGlobalMutation: isGlobal,
+                actor: {
+                  actorKind: 'dreamer',
+                  actorHarness: engine.defaultHarness,
+                  actorModel: modelUsed,
+                  reason: archiveReason,
+                },
+              })
+              engine.updateMemoryMetadata(live.id, {
+                lastVerifiedAt: Math.max(Date.now(), proposed.updatedAt),
+              })
+              consumed.add(live.id)
+              stats.audited += 1
+              stats.archived += 1
+            } catch { /* skip */ }
+            continue
+          }
           const safety = evaluateClaimSafety(live, { action: 'archive' })
           if (safety.allowed) {
             const archiveReason = v.text || 'archived by full memory audit'

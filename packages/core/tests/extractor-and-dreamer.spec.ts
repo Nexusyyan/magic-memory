@@ -672,6 +672,7 @@ describe('Prompt builder pure functions (KV-cache-stable baseline & auto-search 
       category: 'PROJECT_RULES',
       content: 'Always keep baseline prompt byte-stable.',
       importance: 95,
+      sourceKind: 'user',
     }).memory
 
     expect(STATIC_MEMORY_SYSTEM_PROMPT).toContain('ctx_memory')
@@ -723,36 +724,42 @@ describe('Prompt builder pure functions (KV-cache-stable baseline & auto-search 
       category: 'PROJECT_RULES',
       content: 'All migrations must run inside a single SQLite transaction.',
       importance: 85,
+      sourceKind: 'user',
     }).memory
     const mConstraint = engine.writeMemory({
       projectId: pid,
       category: 'CONSTRAINTS',
       content: 'Never spawn osascript for macOS permissions.',
       importance: 80,
+      sourceKind: 'user',
     }).memory
     const mLowConstraint = engine.writeMemory({
       projectId: pid,
       category: 'CONSTRAINTS',
       content: 'Minor low-importance preference.',
       importance: 55,
+      sourceKind: 'user',
     }).memory
     const mArchHigh = engine.writeMemory({
       projectId: pid,
       category: 'ARCHITECTURE',
       content: 'Core workspace layout: 4 crates in single Cargo root.',
       importance: 88,
+      sourceKind: 'user',
     }).memory
     const mArchMed = engine.writeMemory({
       projectId: pid,
       category: 'ARCHITECTURE',
       content: 'Button label in settings view uses subtle outline styling.',
       importance: 72,
+      sourceKind: 'user',
     }).memory
     const mConfigUnpinned = engine.writeMemory({
       projectId: pid,
       category: 'CONFIG_VALUES',
       content: 'Local preview server runs on port 4174.',
       importance: 90,
+      sourceKind: 'user',
     }).memory
     const mConfigPinned = engine.writeMemory({
       projectId: pid,
@@ -760,25 +767,35 @@ describe('Prompt builder pure functions (KV-cache-stable baseline & auto-search 
       content: 'Production DB DSN lives in Secrets Vault entry PROD_DB_URL.',
       importance: 60,
       pinned: true,
+      sourceKind: 'user',
     }).memory
     const mNaming = engine.writeMemory({
       projectId: pid,
       category: 'NAMING',
       content: 'Internal helper file is named foo_bar.ts.',
       importance: 75,
+      sourceKind: 'user',
     }).memory
-    const mLong = engine.writeMemory({
+    // New writes exceeding 280 chars for PROJECT_RULES are rejected; test legacy migrated >420 truncation directly
+    expect(() => engine.writeMemory({
       projectId: pid,
       category: 'PROJECT_RULES',
       content: `Very long rule: ${'detail '.repeat(80)}`,
       importance: 90,
-    }).memory
+      sourceKind: 'user',
+    })).toThrow(/hard cap/i)
+    const mLong = {
+      ...mRule,
+      id: 9999,
+      content: `Very long legacy migrated rule: ${'detail '.repeat(80)}`,
+      importance: 90,
+    }
 
     expect(BASELINE_CATEGORY_ORDER.indexOf('CONSTRAINTS')).toBeLessThan(
       BASELINE_CATEGORY_ORDER.indexOf('ARCHITECTURE'),
     )
 
-    const allMems = engine.getBaselineMemories(pid).projectMemories
+    const allMems = [...engine.getBaselineMemories(pid).projectMemories, mLong]
     const eligible = selectBaselineProjectMemories(allMems)
     const eligibleIds = eligible.map(x => x.id)
     expect(eligibleIds).toContain(mRule.id)
@@ -891,6 +908,7 @@ describe('Prompt builder pure functions (KV-cache-stable baseline & auto-search 
       content: 'Prefer concise Chinese responses and pure ASCII source code.',
       importance: 90,
       pinned: true,
+      sourceKind: 'user',
     })
     expect(normalized.memory.projectId).toBe(GLOBAL_PROJECT_ID)
     expect(normalized.memory.scope).toBe('global')
@@ -1089,6 +1107,7 @@ describe('Prompt builder pure functions (KV-cache-stable baseline & auto-search 
         category: 'PROJECT_RULES',
         content: distinctRuleTopics[i]!,
         importance: 95 - i,
+        sourceKind: 'user',
       })
     }
     // Two near-duplicate rephrasings of distinctRuleTopics[0] with lower importance
@@ -1097,12 +1116,14 @@ describe('Prompt builder pure functions (KV-cache-stable baseline & auto-search 
       category: 'PROJECT_RULES',
       content: 'Before tagging a release, always bump Cargo.toml, tauri.conf.json, and package.json together.',
       importance: 75,
+      sourceKind: 'user',
     }).memory
     const dupRuleB = engine.writeMemory({
       projectId: pid,
       category: 'PROJECT_RULES',
       content: 'Always bump package.json, Cargo.toml, and tauri.conf.json together before tagging a release!',
       importance: 74,
+      sourceKind: 'user',
     }).memory
 
     // Seed 4 CONSTRAINTS and 3 ARCHITECTURE (imp=95, 85, 83)
@@ -1111,24 +1132,28 @@ describe('Prompt builder pure functions (KV-cache-stable baseline & auto-search 
       category: 'CONSTRAINTS',
       content: 'macOS launchd daemon must skip TCC-protected Desktop and Documents scans.',
       importance: 88,
+      sourceKind: 'user',
     }).memory
     const c2 = engine.writeMemory({
       projectId: pid,
       category: 'CONSTRAINTS',
       content: 'Zero native C++ addons allowed; use built-in node:sqlite exclusively.',
       importance: 86,
+      sourceKind: 'user',
     }).memory
     const c3 = engine.writeMemory({
       projectId: pid,
       category: 'CONSTRAINTS',
       content: 'Never restart local proxy service automatically during test suites.',
       importance: 82,
+      sourceKind: 'user',
     }).memory
     engine.writeMemory({
       projectId: pid,
       category: 'CONSTRAINTS',
       content: 'Keep daemon memory footprint under 150MB during background indexing.',
       importance: 74,
+      sourceKind: 'user',
     })
 
     const a1 = engine.writeMemory({
@@ -1136,18 +1161,21 @@ describe('Prompt builder pure functions (KV-cache-stable baseline & auto-search 
       category: 'ARCHITECTURE',
       content: 'Core engine owns SQLite WAL storage, FTS5 search, and Dreamer task leases.',
       importance: 95,
+      sourceKind: 'user',
     }).memory
     const a2 = engine.writeMemory({
       projectId: pid,
       category: 'ARCHITECTURE',
       content: 'Host plugins communicate with background daemon over loopback Bearer HTTP RPC.',
       importance: 85,
+      sourceKind: 'user',
     }).memory
     engine.writeMemory({
       projectId: pid,
       category: 'ARCHITECTURE',
       content: 'Turn queue batches completed sessions with claim leases and retry backoff.',
       importance: 83,
+      sourceKind: 'user',
     })
 
     const selected = selectBaselineProjectMemories(engine.getBaselineMemories(pid).projectMemories)
@@ -1177,6 +1205,7 @@ describe('Prompt builder pure functions (KV-cache-stable baseline & auto-search 
         category: 'PROJECT_RULES',
         content: distinctRuleTopics[i]!,
         importance: 95 - i,
+        sourceKind: 'user',
       })
     }
     const onlyConstraint = engine.writeMemory({
@@ -1185,6 +1214,7 @@ describe('Prompt builder pure functions (KV-cache-stable baseline & auto-search 
       content: 'Single pinned constraint counts toward floor without starving rules.',
       importance: 72,
       pinned: true,
+      sourceKind: 'user',
     }).memory
     const sparseSelected = selectBaselineProjectMemories(
       engine.getBaselineMemories(sparsePid).projectMemories,

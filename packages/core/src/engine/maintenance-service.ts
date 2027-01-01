@@ -83,6 +83,7 @@ export class MaintenanceService {
       GLOBAL_PROJECT_ID,
     )
     countsByCategory.USER_PROFILE = globalProfileCount
+    const reviewStats = this.deps.store.countGlobalReviewStats()
 
     return {
       project: this.deps.store.getProject(projectId),
@@ -93,6 +94,8 @@ export class MaintenanceService {
         projectId,
       ),
       globalProfileCount,
+      pendingReviewCount: reviewStats.pendingReviewCount,
+      proposalCount: reviewStats.proposalCount,
       episodeCount: this.countQuery('SELECT COUNT(*) AS cnt FROM session_episodes WHERE project_id = ?', projectId),
       embeddingProvider: cfg.embedding.provider,
       embeddedMemoryCount: this.deps.embeddings.countEmbeddedMemories(projectId),

@@ -1886,6 +1886,7 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
         category: 'PROJECT_RULES',
         content: `Project rule #${i}: ${'verbose coding standard guideline detail '.repeat(6)}`,
         importance: 95 - i,
+        sourceKind: 'user',
       })
     }
     const c1 = engine.writeMemory({
@@ -1893,30 +1894,35 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
       category: 'CONSTRAINTS',
       content: 'Constraint 1: zero native C++ addons allowed.',
       importance: 88,
+      sourceKind: 'user',
     }).memory
     const c2 = engine.writeMemory({
       projectId: pid,
       category: 'CONSTRAINTS',
       content: 'Constraint 2: pure 7-bit ASCII across all TS files.',
       importance: 86,
+      sourceKind: 'user',
     }).memory
     const c3 = engine.writeMemory({
       projectId: pid,
       category: 'CONSTRAINTS',
       content: 'Constraint 3: never touch production DB in tests.',
       importance: 84,
+      sourceKind: 'user',
     }).memory
     const a1 = engine.writeMemory({
       projectId: pid,
       category: 'ARCHITECTURE',
       content: 'Architecture 1: SQLite WAL + FTS5 hybrid search core.',
       importance: 92,
+      sourceKind: 'user',
     }).memory
     const a2 = engine.writeMemory({
       projectId: pid,
       category: 'ARCHITECTURE',
       content: 'Architecture 2: loopback Bearer RPC daemon bridge.',
       importance: 88,
+      sourceKind: 'user',
     }).memory
 
     // Tight budget (220 tokens): big enough for floor items + 1-2 rules, NOT all 7 verbose rules!

@@ -9,18 +9,23 @@
  * - Single unified `findNearDuplicate()` (exact hash -> lexical -> optional semantic cosine).
  */
 
-import { DEDUP_THRESHOLDS, INTERNAL_CONFIG, type ResolvedConfig } from '../config.js'
+import { DEDUP_THRESHOLDS, type ResolvedConfig } from '../config.js'
+import { createAppError } from '../errors.js'
+import { buildBaselinePreview, wouldEnterBaselineIfApproved } from '../prompt/builder.js'
 import type { EmbeddingService, EmbeddingTargetKind } from '../search/embedding.js'
 import {
   computeContentHash,
-  containsSecretPattern,
   extractCharNgrams,
   ngramJaccardWithPrecomputed,
   redactSecrets,
   tokenizeForSearch,
 } from '../search/tokenizer.js'
 import {
+  ALL_PROJECTS_SCOPE,
   GLOBAL_PROJECT_ID,
+  getMemoryMaxCharsForCategory,
+  type ApprovalState,
+  type BaselinePreviewResponse,
   type EpisodeStatus,
   type HarnessId,
   type MappingOrigin,
@@ -37,9 +42,16 @@ import {
   type MergeProjectResult,
   type MutationActor,
   type ProjectRecord,
+  type ProposeMemoryChangeInput,
+  type RejectionKind,
+  type RejectionSuppressionRecord,
   type ResolveConflictInput,
   type ResolveConflictResult,
   type RevertMemoryInput,
+  type ReviewBucket,
+  type ReviewQueueItem,
+  type ReviewQueueItemKind,
+  type ReviewQueueResponse,
   type SessionEpisodeRecord,
   type SessionTelemetryState,
   type UnmergeMemoryInput,
@@ -54,6 +66,12 @@ import {
   type ResolvedProjectIdentity,
 } from '../storage/project-identity.js'
 import {
+  matchHumanRejectionSuppression,
+  validateMemoryPolicy,
+  type HumanRejectionSuppressionMatch,
+  type RejectionSuppressionCandidate,
+} from './memory-policy.js'
+import {
   applySessionStatePatchInTx,
   clampImportance,
   compareBaselineOrder,
@@ -65,6 +83,7 @@ import {
   mapMemoryRow,
   mapMemoryTombstoneRow,
   mapProjectRow,
+  mapRejectionSuppressionCandidateRow,
   mapSessionStateRow,
   mergeProjectInTx,
   recordMemoryRevisionInTx,
@@ -81,7 +100,36 @@ export type { RecordEpisodeInput, SessionStatePatch, UpdateMemoryMetadataPatch }
 export const EPISODE_COOLING_AGE_DAYS = 30
 export const EPISODE_HISTORIC_AGE_DAYS = 90
 
-const SECRET_REJECTION_MSG = 'Refused to store memory containing a secret or credential pattern'
+export interface ApproveInlineEdit {
+  readonly content?: string
+  readonly category?: MemoryCategory
+  readonly importance?: number
+  readonly pinned?: boolean
+}
+
+function assertHumanReviewActor(actor: MutationActor | undefined, opLabel: string): void {
+  if (actor?.actorKind && actor.actorKind !== 'user') {
+    throw createAppError(
+      'FORBIDDEN',
+      `Human-only review operation "${opLabel}" cannot be invoked by actorKind="${actor.actorKind}".`,
+      'Approve, demote, reject, and proposal acceptance are restricted to human UI RPC and CLI commands.',
+    )
+  }
+}
+
+function isProtectedFromAutomatedMutation(memory: MemoryRecord, actorKind: MemorySourceKind): boolean {
+  return memory.approvalState === 'approved' && (actorKind === 'dreamer' || actorKind === 'extractor')
+}
+
+function formatSuppressionRejectionError(match: HumanRejectionSuppressionMatch): Error {
+  const reasonSuffix = match.tombstone.reason ? ` Reason: "${match.tombstone.reason}".` : ''
+  return createAppError(
+    'FORBIDDEN',
+    `Refused to store memory matching human-rejected suppression #${match.tombstone.id} `
+    + `(${match.matchKind}, sim=${match.similarity}).${reasonSuffix}`,
+    'Remove the suppression via UI Review > Suppressions or `magic-memory review suppressions remove <id>` if this rule is genuinely needed.',
+  )
+}
 
 const EXPLICIT_WRITE_DEFAULT_IMPORTANCE: Readonly<Record<MemoryCategory, number>> = {
   PROJECT_RULES: 78,
@@ -237,30 +285,81 @@ export class MemoryStore {
   // --- Memories CRUD & Unified Near-Duplicate Check -------------------------
 
   writeMemory(input: WriteMemoryInput): WriteMemoryResult {
-    const content = this.validateMemoryContent(input.content, 'Memory content')
     const isGlobal = input.scope === 'global' || input.category === 'USER_PROFILE' || input.projectId === GLOBAL_PROJECT_ID
     const scope: MemoryScope = isGlobal ? 'global' : 'project'
     const targetProjectId = isGlobal ? GLOBAL_PROJECT_ID : input.projectId
     const category: MemoryCategory = isGlobal ? 'USER_PROFILE' : input.category
     const sourceKind: MemorySourceKind = input.sourceKind ?? 'agent'
+    const content = this.validateMemoryContent(input.content, category, 'Memory content', sourceKind)
     const importance = clampImportance(input.importance ?? resolveDefaultMemoryImportance(category, sourceKind))
     const contentHash = computeContentHash(content)
     const searchTokens = tokenizeForSearch(content)
     const sourceHarness: HarnessId = input.sourceHarness ?? this.deps.defaultHarness
     const now = Date.now()
+    const initialApprovalState: ApprovalState = sourceKind === 'user' ? 'approved' : 'pending'
+    const initialApprovedAt = sourceKind === 'user' ? now : null
+    const initialApprovedBy = sourceKind === 'user' ? 'user' : null
 
     const result = this.storage.transaction(() => {
       const existing = this.storage.db
-        .prepare("SELECT id, importance, pinned FROM memories WHERE project_id = ? AND category = ? AND content_hash = ? AND status = 'active' LIMIT 1")
-        .get(targetProjectId, category, contentHash) as { id: number; importance: number; pinned: number } | undefined
+        .prepare("SELECT id, importance, pinned, approval_state FROM memories WHERE project_id = ? AND category = ? AND content_hash = ? AND status = 'active' LIMIT 1")
+        .get(targetProjectId, category, contentHash) as { id: number; importance: number; pinned: number; approval_state?: string } | undefined
       if (existing) {
-        if (sourceKind === 'user' || sourceKind === 'agent') {
+        if (sourceKind === 'user') {
           this.clearTombstoneInTx(targetProjectId, category, contentHash)
+          this.storage.db
+            .prepare(
+              `UPDATE memories
+               SET importance = ?, pinned = ?, approval_state = 'approved',
+                   approved_at = ?, approved_by = 'user', updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(Math.max(existing.importance, importance), input.pinned === true ? 1 : existing.pinned, now, now, existing.id)
+        } else {
+          if (sourceKind === 'agent') {
+            this.clearArchiveTombstoneInTx(targetProjectId, category, contentHash)
+          }
+          this.storage.db
+            .prepare('UPDATE memories SET importance = ?, pinned = ?, updated_at = ? WHERE id = ?')
+            .run(Math.max(existing.importance, importance), input.pinned === true ? 1 : existing.pinned, now, existing.id)
         }
-        this.storage.db
-          .prepare('UPDATE memories SET importance = ?, pinned = ?, updated_at = ? WHERE id = ?')
-          .run(Math.max(existing.importance, importance), input.pinned === true ? 1 : existing.pinned, now, existing.id)
         return { action: 'deduplicated' as const, memory: this.getMemory(existing.id)!, nearDuplicates: [] }
+      }
+
+      if (sourceKind !== 'user') {
+        const humanSuppressions = this.listHumanRejectionCandidatesInTx(targetProjectId)
+        const suppressionMatch = matchHumanRejectionSuppression({ content, contentHash }, humanSuppressions)
+        if (suppressionMatch) {
+          if (sourceKind === 'extractor') {
+            const archivedRow = this.storage.db
+              .prepare(
+                'SELECT * FROM memories WHERE project_id = ? AND content_hash = ? ORDER BY updated_at DESC, id DESC LIMIT 1',
+              )
+              .get(targetProjectId, suppressionMatch.tombstone.contentHash) as SqlRow | undefined
+            const blockedMemory: MemoryRecord = archivedRow
+              ? mapMemoryRow(archivedRow)
+              : this.makeBlockedStubMemory({
+                  projectId: targetProjectId,
+                  category,
+                  content,
+                  contentHash,
+                  importance,
+                  scope,
+                  sourceKind,
+                  sourceSessionId: input.sourceSessionId ?? null,
+                  sourceHarness,
+                  createdAt: suppressionMatch.tombstone.createdAt,
+                })
+            return {
+              action: 'deduplicated' as const,
+              memory: blockedMemory,
+              nearDuplicates: [],
+              blockedByTombstone: true,
+              blockedReason: suppressionMatch.tombstone.reason,
+            }
+          }
+          throw formatSuppressionRejectionError(suppressionMatch)
+        }
       }
 
       const tombstone = this.findTombstoneInTx(targetProjectId, category, contentHash)
@@ -273,39 +372,30 @@ export class MemoryStore {
             .get(targetProjectId, category, contentHash) as SqlRow | undefined
           const blockedMemory: MemoryRecord = archivedRow
             ? mapMemoryRow(archivedRow)
-            : {
-                id: 0,
+            : this.makeBlockedStubMemory({
                 projectId: targetProjectId,
                 category,
                 content,
                 contentHash,
                 importance,
                 scope,
-                status: 'archived',
                 sourceKind,
                 sourceSessionId: input.sourceSessionId ?? null,
                 sourceHarness,
-                backingFiles: [],
-                mappingOrigin: 'unmapped',
-                verificationState: 'unverified',
-                lastVerifiedAt: null,
-                retrievalCount: 0,
-                pinned: false,
-                supersededById: null,
-                conflictWithId: null,
-                conflictReason: null,
                 createdAt: tombstone.createdAt,
-                updatedAt: tombstone.createdAt,
-              }
+              })
           return {
             action: 'deduplicated' as const,
             memory: blockedMemory,
             nearDuplicates: [],
             blockedByTombstone: true,
+            blockedReason: tombstone.reason,
           }
         }
-        if (sourceKind === 'user' || sourceKind === 'agent') {
+        if (sourceKind === 'user') {
           this.clearTombstoneInTx(targetProjectId, category, contentHash)
+        } else if (sourceKind === 'agent' && tombstone.rejectionKind !== 'human_reject') {
+          this.clearArchiveTombstoneInTx(targetProjectId, category, contentHash)
         }
       }
 
@@ -329,12 +419,16 @@ export class MemoryStore {
            importance, scope, status, source_kind, source_session_id, source_harness,
            backing_files_json, mapping_origin, verification_state, last_verified_at,
            retrieval_count, pinned, superseded_by_id, conflict_with_id, conflict_reason,
+           approval_state, approved_at, approved_by,
+           proposal_op, proposal_content, proposal_reason, proposal_at,
            created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, 'unverified', NULL, 0, ?, NULL, NULL, NULL, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, 'unverified', NULL, 0, ?, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)`,
       ).run(
         targetProjectId, category, content, contentHash, searchTokens,
         importance, scope, sourceKind, input.sourceSessionId ?? null, sourceHarness,
-        JSON.stringify(input.backingFiles ?? []), mappingOrigin, pinned ? 1 : 0, now, now,
+        JSON.stringify(input.backingFiles ?? []), mappingOrigin, pinned ? 1 : 0,
+        initialApprovalState, initialApprovedAt, initialApprovedBy,
+        now, now,
       )
       const memoryId = Number(res.lastInsertRowid)
       this.syncMemoryFts(memoryId, targetProjectId, category, searchTokens, 'active')
@@ -361,6 +455,46 @@ export class MemoryStore {
     return result
   }
 
+  /**
+   * Async human-rejection suppression lookup supporting exact hash, char-ngram Jaccard (>= 0.48),
+   * search-token Jaccard (>= 0.55), and optional embedding cosine similarity (>= 0.82).
+   */
+  async checkHumanRejectionSuppression(params: {
+    readonly projectId: string
+    readonly content: string
+    readonly candidateVector?: Float32Array | null
+    readonly signal?: AbortSignal
+  }): Promise<HumanRejectionSuppressionMatch | null> {
+    const trimmed = params.content.trim()
+    if (!trimmed) return null
+    const candidates = this.listHumanRejectionCandidatesInTx(params.projectId)
+    if (candidates.length === 0) return null
+
+    const contentHash = computeContentHash(trimmed)
+    const syncMatch = matchHumanRejectionSuppression(
+      { content: trimmed, contentHash, vector: params.candidateVector ?? null },
+      candidates,
+    )
+    if (syncMatch) return syncMatch
+
+    if (params.candidateVector || !candidates.some(c => c.embedding !== null)) {
+      return null
+    }
+    const embCfg = this.deps.getConfig().embedding
+    if (!this.deps.embeddings.isConfigured(embCfg)) return null
+    try {
+      const vectors = await this.deps.embeddings.embedItems([{ text: trimmed }], embCfg, {
+        purpose: 'document',
+        signal: params.signal,
+      })
+      const vec = vectors?.[0] ?? null
+      if (!vec) return null
+      return matchHumanRejectionSuppression({ content: trimmed, contentHash, vector: vec }, candidates)
+    } catch {
+      return null
+    }
+  }
+
   findNearDuplicate(params: {
     readonly projectId: string
     readonly category: MemoryCategory
@@ -383,6 +517,7 @@ export class MemoryStore {
     status?: MemoryStatus | 'all'
     category?: MemoryCategory
     verificationState?: MemoryVerificationFilter
+    approvalState?: ApprovalState
     limit?: number
   }): MemoryRecord[] {
     const scope = options.scope ?? 'project'
@@ -400,6 +535,10 @@ export class MemoryStore {
     } else if (options.verificationState) {
       where.push('verification_state = ?')
       params.push(options.verificationState)
+    }
+    if (options.approvalState) {
+      where.push('approval_state = ?')
+      params.push(options.approvalState)
     }
     const rows = this.storage.db
       .prepare(`SELECT * FROM memories WHERE ${where.join(' AND ')} ORDER BY pinned DESC, importance DESC, id ASC LIMIT ?`)
@@ -456,7 +595,13 @@ export class MemoryStore {
   listTombstones(projectId: string, limit = 15): MemoryTombstoneRecord[] {
     const capped = Math.max(1, Math.min(100, Math.round(limit)))
     const rows = this.storage.db
-      .prepare('SELECT * FROM memory_tombstones WHERE project_id = ? ORDER BY created_at DESC, id DESC LIMIT ?')
+      .prepare(
+        `SELECT * FROM memory_tombstones
+         WHERE project_id = ?
+         ORDER BY CASE WHEN rejection_kind = 'human_reject' THEN 0 ELSE 1 END ASC,
+                  created_at DESC, id DESC
+         LIMIT ?`,
+      )
       .all(projectId, capped) as SqlRow[]
     return rows.map(mapMemoryTombstoneRow)
   }
@@ -489,13 +634,26 @@ export class MemoryStore {
 
   updateMemory(input: UpdateMemoryInput): MemoryRecord {
     const now = Date.now()
+    const actorKind: MemorySourceKind = input.actor?.actorKind ?? 'agent'
     let contentChanged = false
     const updated = this.storage.transaction(() => {
       const existing = this.getMemory(input.id)
       if (!existing) throw new Error(`Memory #${input.id} not found`)
       this.assertMutationScope(existing, input.projectId, input.allowGlobalMutation === true)
+      if (isProtectedFromAutomatedMutation(existing, actorKind)) {
+        throw createAppError(
+          'FORBIDDEN',
+          `Refused direct ${actorKind} update on human-approved memory #${existing.id}; submit a non-destructive proposal via proposeMemoryChange() instead.`,
+          'Use proposeMemoryChange() so a human can review and accept the update in the Review inbox.',
+        )
+      }
 
-      const nextContent = input.content !== undefined ? this.validateMemoryContent(input.content, 'Updated memory content') : existing.content
+      const nextCategory = existing.scope === 'global' ? 'USER_PROFILE' : (input.category ?? existing.category)
+      const nextContent = input.content !== undefined
+        ? this.validateMemoryContent(input.content, nextCategory, 'Updated memory content', actorKind)
+        : nextCategory !== existing.category
+          ? this.validateMemoryContent(existing.content, nextCategory, 'Updated memory content', actorKind)
+          : existing.content
       if (
         input.content !== undefined
         && input.consolidation === false
@@ -505,7 +663,6 @@ export class MemoryStore {
         throw new Error(`Refused >50% shrink without consolidation flag on memory #${existing.id} (${existing.content.length} -> ${nextContent.length} chars)`)
       }
 
-      const nextCategory = existing.scope === 'global' ? 'USER_PROFILE' : (input.category ?? existing.category)
       const nextImportance = input.importance !== undefined ? clampImportance(input.importance) : existing.importance
       const nextPinned = input.pinned !== undefined ? input.pinned : existing.pinned
       const nextHash = computeContentHash(nextContent)
@@ -515,9 +672,66 @@ export class MemoryStore {
       }
 
       contentChanged = nextHash !== existing.contentHash
-      this.storage.db
-        .prepare('UPDATE memories SET category = ?, content = ?, content_hash = ?, search_tokens = ?, importance = ?, pinned = ?, updated_at = ? WHERE id = ?')
-        .run(nextCategory, nextContent, nextHash, nextTokens, nextImportance, nextPinned ? 1 : 0, now, existing.id)
+      const categoryChanged = nextCategory !== existing.category
+      if (actorKind !== 'user' && contentChanged) {
+        const humanSuppressions = this.listHumanRejectionCandidatesInTx(existing.projectId)
+        const suppressionMatch = matchHumanRejectionSuppression({ content: nextContent, contentHash: nextHash }, humanSuppressions)
+        if (suppressionMatch) {
+          throw formatSuppressionRejectionError(suppressionMatch)
+        }
+      }
+
+      let nextApprovalState: ApprovalState = existing.approvalState
+      let nextApprovedAt: number | null = existing.approvedAt
+      let nextApprovedBy: 'user' | 'migration' | null = existing.approvedBy
+      let clearProposal = false
+
+      if (actorKind === 'user') {
+        nextApprovalState = 'approved'
+        nextApprovedAt = now
+        nextApprovedBy = 'user'
+        clearProposal = true
+      } else if (actorKind === 'agent' && existing.approvalState === 'approved' && (contentChanged || categoryChanged)) {
+        nextApprovalState = 'pending'
+        nextApprovedAt = null
+        nextApprovedBy = null
+        clearProposal = true
+      }
+
+      if (clearProposal) {
+        this.storage.db
+          .prepare(
+            `UPDATE memories
+             SET category = ?, content = ?, content_hash = ?, search_tokens = ?,
+                 importance = ?, pinned = ?,
+                 approval_state = ?, approved_at = ?, approved_by = ?,
+                 proposal_op = NULL, proposal_content = NULL, proposal_reason = NULL, proposal_at = NULL,
+                 updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            nextCategory, nextContent, nextHash, nextTokens,
+            nextImportance, nextPinned ? 1 : 0,
+            nextApprovalState, nextApprovedAt, nextApprovedBy,
+            now, existing.id,
+          )
+      } else {
+        this.storage.db
+          .prepare(
+            `UPDATE memories
+             SET category = ?, content = ?, content_hash = ?, search_tokens = ?,
+                 importance = ?, pinned = ?,
+                 approval_state = ?, approved_at = ?, approved_by = ?,
+                 updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            nextCategory, nextContent, nextHash, nextTokens,
+            nextImportance, nextPinned ? 1 : 0,
+            nextApprovalState, nextApprovedAt, nextApprovedBy,
+            now, existing.id,
+          )
+      }
       this.syncMemoryFts(existing.id, existing.projectId, nextCategory, nextTokens, existing.status)
       if (contentChanged && existing.status === 'active') {
         this.deps.embeddings.enqueueVectorJob('memory', existing.id, nextHash, 'upsert', now)
@@ -556,14 +770,30 @@ export class MemoryStore {
     actor?: MutationActor,
   ): MemoryRecord {
     const now = Date.now()
+    const actorKind: MemorySourceKind = actor?.actorKind ?? 'agent'
     return this.storage.transaction(() => {
       const existing = this.getMemory(id)
       if (!existing) throw new Error(`Memory #${id} not found`)
       this.assertMutationScope(existing, projectId, allowGlobalMutation)
-      this.storage.db.prepare("UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?").run(now, id)
+      if (isProtectedFromAutomatedMutation(existing, actorKind)) {
+        throw createAppError(
+          'FORBIDDEN',
+          `Refused direct ${actorKind} archive on human-approved memory #${existing.id}; submit an archive proposal via proposeMemoryChange() instead.`,
+          'Use proposeMemoryChange({ op: "archive" }) so a human can review the archive proposal.',
+        )
+      }
+      this.storage.db
+        .prepare(
+          `UPDATE memories
+           SET status = 'archived',
+               proposal_op = NULL, proposal_content = NULL, proposal_reason = NULL, proposal_at = NULL,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(now, id)
       this.syncMemoryFts(id, existing.projectId, existing.category, '', 'archived')
       this.deps.embeddings.enqueueVectorJob('memory', id, existing.contentHash, 'delete', now)
-      this.recordTombstoneInTx(existing.projectId, existing.category, existing.contentHash, existing.content, reason, now)
+      this.recordTombstoneInTx(existing.projectId, existing.category, existing.contentHash, existing.content, reason, now, 'archive', null)
       recordMemoryRevisionInTx(this.storage.db, {
         memoryId: id,
         projectId: existing.projectId,
@@ -620,12 +850,19 @@ export class MemoryStore {
   }
 
   mergeMemories(input: MergeMemoriesInput): MemoryRecord {
-    const mergedText = this.validateMemoryContent(input.mergedContent, 'Merged content')
     const now = Date.now()
+    const actorKind: MemorySourceKind = input.actor?.actorKind ?? 'agent'
     const merged = this.storage.transaction(() => {
       const target = this.getMemory(input.targetId)
       if (!target) throw new Error(`Target memory #${input.targetId} not found`)
       this.assertMutationScope(target, input.projectId, input.allowGlobalMutation === true)
+      if (isProtectedFromAutomatedMutation(target, actorKind)) {
+        throw createAppError(
+          'FORBIDDEN',
+          `Refused direct ${actorKind} merge targeting human-approved memory #${target.id}; submit a non-destructive proposal instead.`,
+          'Human-approved memories cannot be merged directly by Dreamer or Extractor.',
+        )
+      }
       const uniqueSources = Array.from(new Set(input.sourceIds)).filter(sid => sid !== target.id)
       if (uniqueSources.length === 0) throw new Error('mergeMemories requires at least one distinct source memory id')
 
@@ -636,6 +873,13 @@ export class MemoryStore {
         const src = this.getMemory(sid)
         if (!src) throw new Error(`Source memory #${sid} not found`)
         this.assertMutationScope(src, input.projectId, input.allowGlobalMutation === true)
+        if (isProtectedFromAutomatedMutation(src, actorKind)) {
+          throw createAppError(
+            'FORBIDDEN',
+            `Refused direct ${actorKind} merge superseding human-approved source memory #${src.id}; submit a non-destructive proposal instead.`,
+            'Human-approved memories cannot be merged directly by Dreamer or Extractor.',
+          )
+        }
         if (src.category !== target.category) {
           throw new Error(`Cross-category merge refused: #${sid} (${src.category}) != #${target.id} (${target.category})`)
         }
@@ -644,8 +888,16 @@ export class MemoryStore {
         maxImportance = Math.max(maxImportance, src.importance)
       }
 
+      const mergedText = this.validateMemoryContent(input.mergedContent, target.category, 'Merged content', actorKind)
       const nextHash = computeContentHash(mergedText)
       const nextTokens = tokenizeForSearch(mergedText)
+      if (actorKind !== 'user' && nextHash !== target.contentHash) {
+        const humanSuppressions = this.listHumanRejectionCandidatesInTx(target.projectId)
+        const suppressionMatch = matchHumanRejectionSuppression({ content: mergedText, contentHash: nextHash }, humanSuppressions)
+        if (suppressionMatch) {
+          throw formatSuppressionRejectionError(suppressionMatch)
+        }
+      }
       if (target.status === 'active') {
         const excluded = new Set<number>([target.id, ...uniqueSources])
         const dupRows = this.storage.db
@@ -661,7 +913,15 @@ export class MemoryStore {
         ? input.actor.reason.trim()
         : null
       for (const src of sourceRecords) {
-        this.storage.db.prepare("UPDATE memories SET status = 'superseded', superseded_by_id = ?, updated_at = ? WHERE id = ?").run(target.id, now, src.id)
+        this.storage.db
+          .prepare(
+            `UPDATE memories
+             SET status = 'superseded', superseded_by_id = ?,
+                 proposal_op = NULL, proposal_content = NULL, proposal_reason = NULL, proposal_at = NULL,
+                 updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(target.id, now, src.id)
         this.syncMemoryFts(src.id, src.projectId, src.category, '', 'superseded')
         this.deps.embeddings.enqueueVectorJob('memory', src.id, src.contentHash, 'delete', now)
         const srcReason = callerReason
@@ -682,10 +942,34 @@ export class MemoryStore {
         })
       }
 
+      let nextApprovalState: ApprovalState = target.approvalState
+      let nextApprovedAt: number | null = target.approvedAt
+      let nextApprovedBy: 'user' | 'migration' | null = target.approvedBy
+      if (actorKind === 'user') {
+        nextApprovalState = 'approved'
+        nextApprovedAt = now
+        nextApprovedBy = 'user'
+      } else if (actorKind === 'agent' && target.approvalState === 'approved' && nextHash !== target.contentHash) {
+        nextApprovalState = 'pending'
+        nextApprovedAt = null
+        nextApprovedBy = null
+      }
+
       const clampedImp = clampImportance(maxImportance)
       this.storage.db
-        .prepare('UPDATE memories SET content = ?, content_hash = ?, search_tokens = ?, importance = ?, backing_files_json = ?, updated_at = ? WHERE id = ?')
-        .run(mergedText, nextHash, nextTokens, clampedImp, JSON.stringify(Array.from(combinedFiles)), now, target.id)
+        .prepare(
+          `UPDATE memories
+           SET content = ?, content_hash = ?, search_tokens = ?, importance = ?, backing_files_json = ?,
+               approval_state = ?, approved_at = ?, approved_by = ?,
+               proposal_op = NULL, proposal_content = NULL, proposal_reason = NULL, proposal_at = NULL,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          mergedText, nextHash, nextTokens, clampedImp, JSON.stringify(Array.from(combinedFiles)),
+          nextApprovalState, nextApprovedAt, nextApprovedBy,
+          now, target.id,
+        )
       this.syncMemoryFts(target.id, target.projectId, target.category, nextTokens, target.status)
       this.deps.embeddings.enqueueVectorJob('memory', target.id, nextHash, 'upsert', now)
       recordMemoryRevisionInTx(this.storage.db, {
@@ -717,10 +1001,18 @@ export class MemoryStore {
   revertMemory(input: RevertMemoryInput): MemoryRecord {
     const target = input.target ?? 'after'
     const now = Date.now()
+    const actorKind: MemorySourceKind = input.actor?.actorKind ?? 'agent'
     const reverted = this.storage.transaction(() => {
       const existing = this.getMemory(input.id)
       if (!existing) throw new Error(`Memory #${input.id} not found`)
       this.assertMutationScope(existing, input.projectId, input.allowGlobalMutation === true)
+      if (isProtectedFromAutomatedMutation(existing, actorKind)) {
+        throw createAppError(
+          'FORBIDDEN',
+          `Refused direct ${actorKind} revert on human-approved memory #${existing.id}.`,
+          'Human-approved memories can only be reverted by a user.',
+        )
+      }
 
       const revRow = this.storage.db
         .prepare('SELECT * FROM memory_revisions WHERE id = ?')
@@ -741,8 +1033,8 @@ export class MemoryStore {
         throw new Error(`Cannot revert memory #${existing.id} to "${target}" state of revision #${rev.id} (${rev.op}) because no snapshot exists`)
       }
 
-      const nextContent = this.validateMemoryContent(rawContent, 'Reverted memory content')
       const nextCategory: MemoryCategory = existing.scope === 'global' ? 'USER_PROFILE' : (rawCategory ?? existing.category)
+      const nextContent = this.validateMemoryContent(rawContent, nextCategory, 'Reverted memory content', actorKind)
       const nextImportance = rawImportance !== null ? clampImportance(rawImportance) : existing.importance
       const nextPinned = rawPinned !== null ? rawPinned : existing.pinned
       const nextStatus: MemoryStatus = rawStatus ?? existing.status
@@ -753,12 +1045,28 @@ export class MemoryStore {
         this.assertNoActiveDuplicate(existing.projectId, nextCategory, nextHash, existing.id)
       }
 
+      let nextApprovalState: ApprovalState = existing.approvalState
+      let nextApprovedAt: number | null = existing.approvedAt
+      let nextApprovedBy: 'user' | 'migration' | null = existing.approvedBy
+      if (
+        actorKind === 'agent'
+        && existing.approvalState === 'approved'
+        && (nextHash !== existing.contentHash || nextCategory !== existing.category)
+      ) {
+        nextApprovalState = 'pending'
+        nextApprovedAt = null
+        nextApprovedBy = null
+      }
+
       const nextSupersededById = nextStatus === 'active' ? null : existing.supersededById
       this.storage.db
         .prepare(
           `UPDATE memories
            SET category = ?, content = ?, content_hash = ?, search_tokens = ?,
-               importance = ?, pinned = ?, status = ?, superseded_by_id = ?, updated_at = ?
+               importance = ?, pinned = ?, status = ?, superseded_by_id = ?,
+               approval_state = ?, approved_at = ?, approved_by = ?,
+               proposal_op = NULL, proposal_content = NULL, proposal_reason = NULL, proposal_at = NULL,
+               updated_at = ?
            WHERE id = ?`,
         )
         .run(
@@ -770,6 +1078,9 @@ export class MemoryStore {
           nextPinned ? 1 : 0,
           nextStatus,
           nextSupersededById,
+          nextApprovalState,
+          nextApprovedAt,
+          nextApprovedBy,
           now,
           existing.id,
         )
@@ -1277,14 +1588,17 @@ export class MemoryStore {
   ): MemoryRecord | null {
     if (this.storage.readOnly || oldId === supersededById) return null
     const now = Date.now()
+    const actorKind: MemorySourceKind = actor?.actorKind ?? 'extractor'
     return this.storage.transaction(() => {
       const existing = this.getMemory(oldId)
       if (!existing || existing.status !== 'active' || existing.pinned) return null
+      if (isProtectedFromAutomatedMutation(existing, actorKind)) return null
       this.storage.db
         .prepare(
           `UPDATE memories
            SET status = 'superseded', superseded_by_id = ?,
                verification_state = 'unverified', conflict_with_id = NULL, conflict_reason = NULL,
+               proposal_op = NULL, proposal_content = NULL, proposal_reason = NULL, proposal_at = NULL,
                updated_at = ?
            WHERE id = ?`,
         )
@@ -1331,16 +1645,685 @@ export class MemoryStore {
     })
   }
 
+  // --- Human Approval Gate, Proposals, Review Queue & Suppressions ----------
+
+  approveMemories(
+    ids: readonly number[],
+    actor?: MutationActor,
+    inlineEdit?: ApproveInlineEdit,
+  ): MemoryRecord[] {
+    assertHumanReviewActor(actor, 'approveMemories')
+    const uniqueIds = Array.from(new Set(ids)).filter(id => Number.isInteger(id) && id > 0)
+    if (uniqueIds.length === 0) {
+      throw createAppError('INVALID_ARGUMENT', 'At least one valid memory id is required to approve.', 'Pass one or more positive memory IDs.')
+    }
+    if (inlineEdit && uniqueIds.length > 1) {
+      throw createAppError('INVALID_ARGUMENT', 'Inline edits are only supported when approving a single memory.', 'Approve a single memory id when supplying inline content/category edits.')
+    }
+    const now = Date.now()
+    const effectiveActor: MutationActor = {
+      ...actor,
+      actorKind: 'user',
+      actorHarness: actor?.actorHarness ?? this.deps.defaultHarness,
+    }
+    const toEmbed: MemoryRecord[] = []
+
+    const approved = this.storage.transaction(() => {
+      const out: MemoryRecord[] = []
+      for (const id of uniqueIds) {
+        const existing = this.getMemory(id)
+        if (!existing) throw createAppError('NOT_FOUND', `Memory #${id} not found`, 'Verify the memory ID via review list.')
+        if (existing.status !== 'active') {
+          throw createAppError('CONFLICT', `Cannot approve non-active memory #${id} (status: ${existing.status})`, 'Restore the memory before approving it.')
+        }
+
+        const nextCategory: MemoryCategory = existing.scope === 'global'
+          ? 'USER_PROFILE'
+          : (inlineEdit?.category ?? existing.category)
+        const nextContent = inlineEdit?.content !== undefined
+          ? this.validateMemoryContent(inlineEdit.content, nextCategory, 'Approved memory content', 'user')
+          : inlineEdit?.category !== undefined && inlineEdit.category !== existing.category
+            ? this.validateMemoryContent(existing.content, nextCategory, 'Approved memory content', 'user')
+            : existing.content
+        const nextImportance = inlineEdit?.importance !== undefined ? clampImportance(inlineEdit.importance) : existing.importance
+        const nextPinned = inlineEdit?.pinned !== undefined ? inlineEdit.pinned : existing.pinned
+        const nextHash = computeContentHash(nextContent)
+        const nextTokens = tokenizeForSearch(nextContent)
+        const contentChanged = nextHash !== existing.contentHash
+        if (contentChanged || nextCategory !== existing.category) {
+          this.assertNoActiveDuplicate(existing.projectId, nextCategory, nextHash, existing.id)
+        }
+
+        this.storage.db
+          .prepare(
+            `UPDATE memories
+             SET category = ?, content = ?, content_hash = ?, search_tokens = ?,
+                 importance = ?, pinned = ?,
+                 approval_state = 'approved', approved_at = ?, approved_by = 'user',
+                 proposal_op = NULL, proposal_content = NULL, proposal_reason = NULL, proposal_at = NULL,
+                 updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            nextCategory, nextContent, nextHash, nextTokens,
+            nextImportance, nextPinned ? 1 : 0,
+            now, now, existing.id,
+          )
+        if (contentChanged || nextCategory !== existing.category) {
+          this.syncMemoryFts(existing.id, existing.projectId, nextCategory, nextTokens, 'active')
+        }
+        if (contentChanged) {
+          this.deps.embeddings.enqueueVectorJob('memory', existing.id, nextHash, 'upsert', now)
+        }
+        this.clearTombstoneInTx(existing.projectId, nextCategory, nextHash)
+        recordMemoryRevisionInTx(this.storage.db, {
+          memoryId: existing.id,
+          projectId: existing.projectId,
+          op: 'approve',
+          prev: snapshotMemoryFields(existing),
+          next: {
+            content: nextContent,
+            category: nextCategory,
+            importance: nextImportance,
+            pinned: nextPinned,
+            status: 'active',
+          },
+          actor: effectiveActor,
+          defaultActorKind: 'user',
+          defaultActorHarness: this.deps.defaultHarness,
+          reason: effectiveActor.reason ?? 'approved by user',
+          createdAt: now,
+        })
+        this.touchProject(existing.projectId, now)
+        const updated = this.getMemory(existing.id)!
+        if (contentChanged) toEmbed.push(updated)
+        out.push(updated)
+      }
+      return out
+    })
+
+    for (const mem of toEmbed) {
+      this.deps.scheduleEmbedding?.('memory', mem.id, mem.content, mem.contentHash, mem.category)
+    }
+    return approved
+  }
+
+  demoteMemories(ids: readonly number[], actor?: MutationActor): MemoryRecord[] {
+    assertHumanReviewActor(actor, 'demoteMemories')
+    const uniqueIds = Array.from(new Set(ids)).filter(id => Number.isInteger(id) && id > 0)
+    if (uniqueIds.length === 0) {
+      throw createAppError('INVALID_ARGUMENT', 'At least one valid memory id is required to demote.', 'Pass one or more positive memory IDs.')
+    }
+    const now = Date.now()
+    const effectiveActor: MutationActor = {
+      ...actor,
+      actorKind: 'user',
+      actorHarness: actor?.actorHarness ?? this.deps.defaultHarness,
+    }
+    return this.storage.transaction(() => {
+      const out: MemoryRecord[] = []
+      for (const id of uniqueIds) {
+        const existing = this.getMemory(id)
+        if (!existing) throw createAppError('NOT_FOUND', `Memory #${id} not found`, 'Verify the memory ID via review list.')
+        if (existing.status !== 'active') {
+          throw createAppError('CONFLICT', `Cannot demote non-active memory #${id} (status: ${existing.status})`, 'Restore the memory before demoting it.')
+        }
+        this.storage.db
+          .prepare(
+            `UPDATE memories
+             SET approval_state = 'demoted', approved_at = ?, approved_by = 'user', updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(now, now, existing.id)
+        recordMemoryRevisionInTx(this.storage.db, {
+          memoryId: existing.id,
+          projectId: existing.projectId,
+          op: 'demote',
+          prev: snapshotMemoryFields(existing),
+          next: snapshotMemoryFields(existing),
+          actor: effectiveActor,
+          defaultActorKind: 'user',
+          defaultActorHarness: this.deps.defaultHarness,
+          reason: effectiveActor.reason ?? 'demoted to search-only by user',
+          createdAt: now,
+        })
+        this.touchProject(existing.projectId, now)
+        out.push(this.getMemory(existing.id)!)
+      }
+      return out
+    })
+  }
+
+  rejectMemories(ids: readonly number[], reason?: string | null, actor?: MutationActor): MemoryRecord[] {
+    assertHumanReviewActor(actor, 'rejectMemories')
+    const uniqueIds = Array.from(new Set(ids)).filter(id => Number.isInteger(id) && id > 0)
+    if (uniqueIds.length === 0) {
+      throw createAppError('INVALID_ARGUMENT', 'At least one valid memory id is required to reject.', 'Pass one or more positive memory IDs.')
+    }
+    const now = Date.now()
+    const cleanReason = typeof reason === 'string' && reason.trim().length > 0
+      ? reason.trim().slice(0, 240)
+      : (typeof actor?.reason === 'string' && actor.reason.trim().length > 0 ? actor.reason.trim().slice(0, 240) : null)
+    const effectiveActor: MutationActor = {
+      ...actor,
+      actorKind: 'user',
+      actorHarness: actor?.actorHarness ?? this.deps.defaultHarness,
+      reason: cleanReason,
+    }
+
+    return this.storage.transaction(() => {
+      const out: MemoryRecord[] = []
+      const embStmt = this.storage.db.prepare(
+        "SELECT vector_blob FROM memory_embeddings WHERE target_kind = 'memory' AND target_id = ? LIMIT 1",
+      )
+      for (const id of uniqueIds) {
+        const existing = this.getMemory(id)
+        if (!existing) throw createAppError('NOT_FOUND', `Memory #${id} not found`, 'Verify the memory ID via review list.')
+        const embRow = embStmt.get(existing.id) as { vector_blob?: Uint8Array } | undefined
+        const embBlob = embRow?.vector_blob instanceof Uint8Array && embRow.vector_blob.byteLength >= 4
+          ? embRow.vector_blob
+          : null
+
+        this.storage.db
+          .prepare(
+            `UPDATE memories
+             SET status = 'archived',
+                 conflict_with_id = NULL, conflict_reason = NULL,
+                 proposal_op = NULL, proposal_content = NULL, proposal_reason = NULL, proposal_at = NULL,
+                 updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(now, existing.id)
+        this.syncMemoryFts(existing.id, existing.projectId, existing.category, '', 'archived')
+        this.deps.embeddings.enqueueVectorJob('memory', existing.id, existing.contentHash, 'delete', now)
+        this.recordTombstoneInTx(
+          existing.projectId,
+          existing.category,
+          existing.contentHash,
+          existing.content,
+          cleanReason,
+          now,
+          'human_reject',
+          embBlob,
+        )
+        recordMemoryRevisionInTx(this.storage.db, {
+          memoryId: existing.id,
+          projectId: existing.projectId,
+          op: 'reject',
+          prev: snapshotMemoryFields(existing),
+          next: { ...snapshotMemoryFields(existing), status: 'archived' },
+          actor: effectiveActor,
+          defaultActorKind: 'user',
+          defaultActorHarness: this.deps.defaultHarness,
+          reason: cleanReason ?? 'rejected by user',
+          createdAt: now,
+        })
+        this.touchProject(existing.projectId, now)
+        out.push(this.getMemory(existing.id)!)
+      }
+      return out
+    })
+  }
+
+  proposeMemoryChange(input: ProposeMemoryChangeInput): MemoryRecord {
+    const now = Date.now()
+    const actorKind: MemorySourceKind = input.actor?.actorKind ?? 'dreamer'
+    const cleanReason = input.reason.trim().slice(0, 280)
+    if (!cleanReason) {
+      throw createAppError('INVALID_ARGUMENT', 'Proposal reason cannot be empty.', 'Provide a concise reason explaining why the change is proposed.')
+    }
+
+    return this.storage.transaction(() => {
+      const existing = this.getMemory(input.id)
+      if (!existing) throw createAppError('NOT_FOUND', `Memory #${input.id} not found`, 'Verify the target memory id.')
+      this.assertMutationScope(existing, input.projectId, input.allowGlobalMutation === true)
+      if (existing.status !== 'active') {
+        throw createAppError('CONFLICT', `Cannot propose change on non-active memory #${existing.id} (status: ${existing.status})`, 'Proposals only apply to active memories.')
+      }
+
+      let proposedContent: string | null = null
+      if (input.op === 'update') {
+        const raw = input.content ?? ''
+        proposedContent = this.validateMemoryContent(raw, existing.category, 'Proposed memory content', actorKind)
+        const proposedHash = computeContentHash(proposedContent)
+        if (proposedHash === existing.contentHash) {
+          throw createAppError('INVALID_ARGUMENT', `Proposed update for memory #${existing.id} is identical to live content.`, 'Only submit proposals that meaningfully refine the memory.')
+        }
+        if (actorKind !== 'user') {
+          const humanSuppressions = this.listHumanRejectionCandidatesInTx(existing.projectId)
+          const suppressionMatch = matchHumanRejectionSuppression({ content: proposedContent, contentHash: proposedHash }, humanSuppressions)
+          if (suppressionMatch) {
+            throw formatSuppressionRejectionError(suppressionMatch)
+          }
+        }
+      }
+
+      this.storage.db
+        .prepare(
+          `UPDATE memories
+           SET proposal_op = ?, proposal_content = ?, proposal_reason = ?, proposal_at = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(input.op, proposedContent, cleanReason, now, now, existing.id)
+
+      recordMemoryRevisionInTx(this.storage.db, {
+        memoryId: existing.id,
+        projectId: existing.projectId,
+        op: 'propose',
+        prev: snapshotMemoryFields(existing),
+        next: snapshotMemoryFields(existing),
+        actor: input.actor,
+        defaultActorKind: actorKind,
+        defaultActorHarness: this.deps.defaultHarness,
+        reason: `proposal(${input.op}): ${cleanReason}`,
+        createdAt: now,
+      })
+      this.touchProject(existing.projectId, now)
+      return this.getMemory(existing.id)!
+    })
+  }
+
+  acceptMemoryProposal(id: number, actor?: MutationActor): MemoryRecord {
+    assertHumanReviewActor(actor, 'acceptMemoryProposal')
+    const now = Date.now()
+    const effectiveActor: MutationActor = {
+      ...actor,
+      actorKind: 'user',
+      actorHarness: actor?.actorHarness ?? this.deps.defaultHarness,
+    }
+    let scheduleEmbed = false
+    const updated = this.storage.transaction(() => {
+      const existing = this.getMemory(id)
+      if (!existing) throw createAppError('NOT_FOUND', `Memory #${id} not found`, 'Verify the memory ID via review list.')
+      if (!existing.proposalOp) {
+        throw createAppError('CONFLICT', `Memory #${id} has no pending AI proposal.`, 'Refresh the Review queue to check current proposals.')
+      }
+
+      if (existing.proposalOp === 'update') {
+        const nextContent = this.validateMemoryContent(
+          existing.proposalContent ?? '',
+          existing.category,
+          'Accepted proposal content',
+          'user',
+        )
+        const nextHash = computeContentHash(nextContent)
+        const nextTokens = tokenizeForSearch(nextContent)
+        if (existing.status === 'active') {
+          this.assertNoActiveDuplicate(existing.projectId, existing.category, nextHash, existing.id)
+        }
+        this.storage.db
+          .prepare(
+            `UPDATE memories
+             SET content = ?, content_hash = ?, search_tokens = ?,
+                 approval_state = 'approved', approved_at = ?, approved_by = 'user',
+                 proposal_op = NULL, proposal_content = NULL, proposal_reason = NULL, proposal_at = NULL,
+                 updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(nextContent, nextHash, nextTokens, now, now, existing.id)
+        this.syncMemoryFts(existing.id, existing.projectId, existing.category, nextTokens, existing.status)
+        if (existing.status === 'active') {
+          this.deps.embeddings.enqueueVectorJob('memory', existing.id, nextHash, 'upsert', now)
+          scheduleEmbed = true
+        }
+        recordMemoryRevisionInTx(this.storage.db, {
+          memoryId: existing.id,
+          projectId: existing.projectId,
+          op: 'accept_proposal',
+          prev: snapshotMemoryFields(existing),
+          next: { ...snapshotMemoryFields(existing), content: nextContent },
+          actor: effectiveActor,
+          defaultActorKind: 'user',
+          defaultActorHarness: this.deps.defaultHarness,
+          reason: effectiveActor.reason ?? (existing.proposalReason ? `accepted update proposal: ${existing.proposalReason}` : 'accepted update proposal'),
+          createdAt: now,
+        })
+      } else {
+        const archiveReason = existing.proposalReason || 'accepted archive proposal'
+        this.storage.db
+          .prepare(
+            `UPDATE memories
+             SET status = 'archived',
+                 conflict_with_id = NULL, conflict_reason = NULL,
+                 proposal_op = NULL, proposal_content = NULL, proposal_reason = NULL, proposal_at = NULL,
+                 updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(now, existing.id)
+        this.syncMemoryFts(existing.id, existing.projectId, existing.category, '', 'archived')
+        this.deps.embeddings.enqueueVectorJob('memory', existing.id, existing.contentHash, 'delete', now)
+        this.recordTombstoneInTx(existing.projectId, existing.category, existing.contentHash, existing.content, archiveReason, now, 'archive', null)
+        recordMemoryRevisionInTx(this.storage.db, {
+          memoryId: existing.id,
+          projectId: existing.projectId,
+          op: 'accept_proposal',
+          prev: snapshotMemoryFields(existing),
+          next: { ...snapshotMemoryFields(existing), status: 'archived' },
+          actor: effectiveActor,
+          defaultActorKind: 'user',
+          defaultActorHarness: this.deps.defaultHarness,
+          reason: effectiveActor.reason ?? `accepted archive proposal: ${archiveReason}`,
+          createdAt: now,
+        })
+      }
+
+      this.touchProject(existing.projectId, now)
+      return this.getMemory(existing.id)!
+    })
+
+    if (scheduleEmbed) {
+      this.deps.scheduleEmbedding?.('memory', updated.id, updated.content, updated.contentHash, updated.category)
+    }
+    return updated
+  }
+
+  dismissMemoryProposal(id: number, actor?: MutationActor): MemoryRecord {
+    assertHumanReviewActor(actor, 'dismissMemoryProposal')
+    const now = Date.now()
+    const effectiveActor: MutationActor = {
+      ...actor,
+      actorKind: 'user',
+      actorHarness: actor?.actorHarness ?? this.deps.defaultHarness,
+    }
+    return this.storage.transaction(() => {
+      const existing = this.getMemory(id)
+      if (!existing) throw createAppError('NOT_FOUND', `Memory #${id} not found`, 'Verify the memory ID via review list.')
+      if (!existing.proposalOp) {
+        throw createAppError('CONFLICT', `Memory #${id} has no pending AI proposal.`, 'Refresh the Review queue to check current proposals.')
+      }
+      this.storage.db
+        .prepare(
+          `UPDATE memories
+           SET proposal_op = NULL, proposal_content = NULL, proposal_reason = NULL, proposal_at = NULL,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(now, existing.id)
+      recordMemoryRevisionInTx(this.storage.db, {
+        memoryId: existing.id,
+        projectId: existing.projectId,
+        op: 'dismiss_proposal',
+        prev: snapshotMemoryFields(existing),
+        next: snapshotMemoryFields(existing),
+        actor: effectiveActor,
+        defaultActorKind: 'user',
+        defaultActorHarness: this.deps.defaultHarness,
+        reason: effectiveActor.reason ?? `dismissed ${existing.proposalOp} proposal`,
+        createdAt: now,
+      })
+      this.touchProject(existing.projectId, now)
+      return this.getMemory(existing.id)!
+    })
+  }
+
+  countGlobalReviewStats(): { readonly pendingReviewCount: number; readonly proposalCount: number } {
+    const row = this.storage.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS review_total,
+           SUM(CASE WHEN proposal_op IS NOT NULL THEN 1 ELSE 0 END) AS proposal_total
+         FROM memories
+         WHERE status = 'active'
+           AND (approval_state = 'pending' OR proposal_op IS NOT NULL OR verification_state IN ('stale', 'conflict'))`,
+      )
+      .get() as { review_total?: number; proposal_total?: number } | undefined
+    return {
+      pendingReviewCount: Number(row?.review_total ?? 0),
+      proposalCount: Number(row?.proposal_total ?? 0),
+    }
+  }
+
+  listReviewQueue(options: {
+    readonly projectId?: string
+    readonly bucket?: ReviewBucket
+    readonly limit?: number
+  } = {}): ReviewQueueResponse {
+    const rawProjectId = options.projectId?.trim()
+    const scopedProjectId = rawProjectId && rawProjectId !== ALL_PROJECTS_SCOPE ? rawProjectId : ALL_PROJECTS_SCOPE
+    const bucket: ReviewBucket = options.bucket ?? 'all'
+    const limit = Math.max(1, Math.min(500, Math.round(options.limit ?? 100)))
+
+    const where = [
+      "status = 'active'",
+      "(approval_state = 'pending' OR proposal_op IS NOT NULL OR verification_state IN ('stale', 'conflict'))",
+    ]
+    const params: (string | number)[] = []
+    if (scopedProjectId !== ALL_PROJECTS_SCOPE) {
+      where.push('project_id = ?')
+      params.push(scopedProjectId)
+    }
+
+    const rows = this.storage.db
+      .prepare(
+        `SELECT * FROM memories
+         WHERE ${where.join(' AND ')}
+         ORDER BY
+           CASE
+             WHEN proposal_op IS NOT NULL THEN 0
+             WHEN verification_state = 'conflict' THEN 1
+             WHEN approval_state = 'pending' THEN 2
+             ELSE 3
+           END ASC,
+           updated_at DESC,
+           id DESC`,
+      )
+      .all(...params) as SqlRow[]
+
+    const allMemories = rows.map(mapMemoryRow)
+    let pendingCount = 0
+    let proposalsCount = 0
+    let issuesCount = 0
+    for (const m of allMemories) {
+      if (m.approvalState === 'pending') pendingCount += 1
+      if (m.proposalOp !== null) proposalsCount += 1
+      if (m.verificationState === 'stale' || m.verificationState === 'conflict') issuesCount += 1
+    }
+
+    const filtered = allMemories.filter(m => {
+      if (bucket === 'pending') return m.approvalState === 'pending'
+      if (bucket === 'proposals') return m.proposalOp !== null
+      if (bucket === 'issues') return m.verificationState === 'stale' || m.verificationState === 'conflict'
+      return true
+    }).slice(0, limit)
+
+    const projectNameById = new Map<string, string>()
+    for (const p of this.listProjects({ includeGlobal: true })) {
+      projectNameById.set(p.projectId, p.displayName || p.projectId)
+    }
+
+    const items: ReviewQueueItem[] = filtered.map(m => {
+      const kinds: ReviewQueueItemKind[] = []
+      if (m.proposalOp !== null) kinds.push('proposal')
+      if (m.approvalState === 'pending') kinds.push('pending')
+      if (m.verificationState === 'stale' || m.verificationState === 'conflict') kinds.push('issue')
+      const primaryKind: ReviewQueueItemKind =
+        m.proposalOp !== null
+          ? 'proposal'
+          : (m.verificationState === 'stale' || m.verificationState === 'conflict')
+            ? 'issue'
+            : 'pending'
+
+      let conflictCounterpart: MemoryRecord | null = null
+      if (m.verificationState === 'conflict') {
+        if (m.conflictWithId) {
+          conflictCounterpart = this.getMemory(m.conflictWithId)
+        }
+        if (!conflictCounterpart) {
+          const reverseRow = this.storage.db
+            .prepare("SELECT * FROM memories WHERE conflict_with_id = ? AND id != ? AND status = 'active' ORDER BY id ASC LIMIT 1")
+            .get(m.id, m.id) as SqlRow | undefined
+          if (reverseRow) conflictCounterpart = mapMemoryRow(reverseRow)
+        }
+        if (conflictCounterpart?.id === m.id) conflictCounterpart = null
+      }
+
+      return {
+        memory: m,
+        projectName: projectNameById.get(m.projectId) ?? (m.projectId === GLOBAL_PROJECT_ID ? 'Global User Profile' : m.projectId),
+        kinds,
+        primaryKind,
+        maxChars: getMemoryMaxCharsForCategory(m.category),
+        willEnterBaseline: wouldEnterBaselineIfApproved(m),
+        conflictCounterpart,
+      }
+    })
+
+    return {
+      projectId: scopedProjectId,
+      bucket,
+      counts: {
+        all: allMemories.length,
+        pending: pendingCount,
+        proposals: proposalsCount,
+        issues: issuesCount,
+      },
+      items,
+    }
+  }
+
+  previewBaseline(projectId: string): BaselinePreviewResponse {
+    const cfg = this.deps.getConfig()
+    const targetProjectId = projectId.trim() || GLOBAL_PROJECT_ID
+    const globalOnly = targetProjectId === GLOBAL_PROJECT_ID
+    const proj = globalOnly ? null : this.getProject(targetProjectId)
+    const displayName = globalOnly ? 'Global User Profile' : (proj?.displayName || targetProjectId)
+    const baseline = this.getBaselineMemories(targetProjectId)
+    return buildBaselinePreview({
+      projectId: targetProjectId,
+      displayName,
+      userProfile: baseline.userProfile,
+      projectMemories: globalOnly ? [] : baseline.projectMemories,
+      userProfileBudgetTokens: cfg.userProfileBudgetTokens,
+      baselineBudgetTokens: cfg.baselineBudgetTokens,
+      globalOnly,
+    })
+  }
+
+  listRejectionSuppressions(projectId?: string, limit = 100): RejectionSuppressionRecord[] {
+    const capped = Math.max(1, Math.min(500, Math.round(limit)))
+    const trimmed = projectId?.trim()
+    const scoped = trimmed && trimmed !== ALL_PROJECTS_SCOPE ? trimmed : null
+    const rows = scoped
+      ? (this.storage.db
+          .prepare(
+            `SELECT * FROM memory_tombstones
+             WHERE rejection_kind = 'human_reject' AND project_id = ?
+             ORDER BY created_at DESC, id DESC LIMIT ?`,
+          )
+          .all(scoped, capped) as SqlRow[])
+      : (this.storage.db
+          .prepare(
+            `SELECT * FROM memory_tombstones
+             WHERE rejection_kind = 'human_reject'
+             ORDER BY created_at DESC, id DESC LIMIT ?`,
+          )
+          .all(capped) as SqlRow[])
+
+    const projectNameById = new Map<string, string>()
+    for (const p of this.listProjects({ includeGlobal: true })) {
+      projectNameById.set(p.projectId, p.displayName || p.projectId)
+    }
+
+    return rows.map(r => {
+      const cand = mapRejectionSuppressionCandidateRow(r)
+      return {
+        id: cand.id,
+        projectId: cand.projectId,
+        projectName: projectNameById.get(cand.projectId) ?? (cand.projectId === GLOBAL_PROJECT_ID ? 'Global User Profile' : cand.projectId),
+        category: cand.category,
+        contentHash: cand.contentHash,
+        contentPreview: cand.contentPreview,
+        reason: cand.reason,
+        rejectionKind: cand.rejectionKind,
+        hasEmbedding: cand.embedding !== null,
+        createdAt: cand.createdAt,
+      }
+    })
+  }
+
+  removeRejectionSuppression(id: number): boolean {
+    if (!Number.isInteger(id) || id <= 0) return false
+    return this.storage.transaction(() => {
+      const res = this.storage.db
+        .prepare("DELETE FROM memory_tombstones WHERE id = ? AND rejection_kind = 'human_reject'")
+        .run(id)
+      return Number(res.changes) > 0
+    })
+  }
+
   // --- Internal Helpers -----------------------------------------------------
 
-  private validateMemoryContent(raw: string, label: string): string {
-    const trimmed = raw.trim()
-    if (!trimmed) throw new Error(`${label} cannot be empty`)
-    if (trimmed.length > INTERNAL_CONFIG.maxMemoryChars) {
-      throw new Error(`${label} exceeds maxMemoryChars (${trimmed.length} > ${INTERNAL_CONFIG.maxMemoryChars})`)
+  private makeBlockedStubMemory(params: {
+    readonly projectId: string
+    readonly category: MemoryCategory
+    readonly content: string
+    readonly contentHash: string
+    readonly importance: number
+    readonly scope: MemoryScope
+    readonly sourceKind: MemorySourceKind
+    readonly sourceSessionId: string | null
+    readonly sourceHarness: HarnessId
+    readonly createdAt: number
+  }): MemoryRecord {
+    return {
+      id: 0,
+      projectId: params.projectId,
+      category: params.category,
+      content: params.content,
+      contentHash: params.contentHash,
+      importance: params.importance,
+      scope: params.scope,
+      status: 'archived',
+      sourceKind: params.sourceKind,
+      sourceSessionId: params.sourceSessionId,
+      sourceHarness: params.sourceHarness,
+      backingFiles: [],
+      mappingOrigin: 'unmapped',
+      verificationState: 'unverified',
+      lastVerifiedAt: null,
+      retrievalCount: 0,
+      pinned: false,
+      supersededById: null,
+      conflictWithId: null,
+      conflictReason: null,
+      approvalState: 'pending',
+      approvedAt: null,
+      approvedBy: null,
+      proposalOp: null,
+      proposalContent: null,
+      proposalReason: null,
+      proposalAt: null,
+      createdAt: params.createdAt,
+      updatedAt: params.createdAt,
     }
-    if (containsSecretPattern(trimmed)) throw new Error(SECRET_REJECTION_MSG)
-    return trimmed
+  }
+
+  private validateMemoryContent(
+    raw: string,
+    category: MemoryCategory,
+    label: string,
+    actorKind: MemorySourceKind,
+  ): string {
+    const verdict = validateMemoryPolicy({ content: raw, category, actorKind, label })
+    if (!verdict.ok) {
+      if (verdict.code === 'SECRET_DETECTED') {
+        throw createAppError('SECRET_DETECTED', verdict.reason ?? 'Refused to store secret', 'Remove secrets or credentials before storing.')
+      }
+      throw new Error(verdict.reason ?? `${label} failed policy validation`)
+    }
+    return raw.trim()
+  }
+
+  private listHumanRejectionCandidatesInTx(projectId: string): RejectionSuppressionCandidate[] {
+    if (this.storage.schemaVersion < 7) return []
+    const rows = this.storage.db
+      .prepare(
+        `SELECT * FROM memory_tombstones
+         WHERE project_id = ? AND rejection_kind = 'human_reject'
+         ORDER BY created_at DESC, id DESC LIMIT 200`,
+      )
+      .all(projectId) as SqlRow[]
+    return rows.map(mapRejectionSuppressionCandidateRow)
   }
 
   private assertMutationScope(memory: MemoryRecord, callerProjectId: string, allowGlobal: boolean): void {
@@ -1388,26 +2371,45 @@ export class MemoryStore {
     content: string,
     reason: string | null | undefined,
     now: number,
+    rejectionKind: RejectionKind = 'archive',
+    embedding: Uint8Array | null = null,
   ): void {
     if (this.storage.schemaVersion < 6) return
-    const preview = content.replace(/\s+/g, ' ').trim().slice(0, 200)
+    const preview = content.replace(/\s+/g, ' ').trim().slice(0, 400)
     const cleanReason = typeof reason === 'string' && reason.trim().length > 0 ? reason.trim().slice(0, 240) : null
+    const tokens = tokenizeForSearch(content)
     this.storage.db
       .prepare(
-        `INSERT INTO memory_tombstones (project_id, category, content_hash, content_preview, reason, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO memory_tombstones (
+           project_id, category, content_hash, content_preview, reason,
+           rejection_kind, search_tokens, embedding, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(project_id, category, content_hash) DO UPDATE SET
            content_preview = excluded.content_preview,
-           reason = excluded.reason,
+           reason = COALESCE(excluded.reason, memory_tombstones.reason),
+           rejection_kind = CASE
+             WHEN excluded.rejection_kind = 'human_reject' OR memory_tombstones.rejection_kind = 'human_reject'
+             THEN 'human_reject'
+             ELSE excluded.rejection_kind
+           END,
+           search_tokens = CASE WHEN excluded.search_tokens != '' THEN excluded.search_tokens ELSE memory_tombstones.search_tokens END,
+           embedding = COALESCE(excluded.embedding, memory_tombstones.embedding),
            created_at = excluded.created_at`,
       )
-      .run(projectId, category, contentHash, preview, cleanReason, now)
+      .run(projectId, category, contentHash, preview, cleanReason, rejectionKind, tokens, embedding, now)
   }
 
   private clearTombstoneInTx(projectId: string, category: MemoryCategory, contentHash: string): void {
     if (this.storage.schemaVersion < 6) return
     this.storage.db
       .prepare('DELETE FROM memory_tombstones WHERE project_id = ? AND category = ? AND content_hash = ?')
+      .run(projectId, category, contentHash)
+  }
+
+  private clearArchiveTombstoneInTx(projectId: string, category: MemoryCategory, contentHash: string): void {
+    if (this.storage.schemaVersion < 6) return
+    this.storage.db
+      .prepare("DELETE FROM memory_tombstones WHERE project_id = ? AND category = ? AND content_hash = ? AND rejection_kind != 'human_reject'")
       .run(projectId, category, contentHash)
   }
 }

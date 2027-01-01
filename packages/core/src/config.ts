@@ -88,7 +88,7 @@ export const CONFIG_BOUNDS = {
 
 /** Internal tuning constants removed from user-facing config surface in Route-B. */
 export const INTERNAL_CONFIG = {
-  maxMemoryChars: 4000,
+  maxMemoryChars: 400,
   extractorTriggerTokens: 12_000,
   extractorCooldownSeconds: 120,
   extractorMaxOutputTokens: 4096,

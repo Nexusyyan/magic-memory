@@ -13,6 +13,8 @@ import {
 } from '../search/tokenizer.js'
 import {
   CATEGORY_PRIORITY,
+  type BaselinePreviewItem,
+  type BaselinePreviewResponse,
   type MemoryRecord,
   type ProjectMemoryCategory,
   type UnifiedSearchHit,
@@ -108,17 +110,32 @@ function escapeXmlAttr(raw: string): string {
 
 /**
  * Baseline admission safety gate:
+ * - Strictly requires `approvalState === 'approved'` (human-confirmed or v6->v7 migrated baseline).
  * - Strictly excludes `conflict` and `stale` memories from session baseline injection.
- * - Excludes unverified `extractor` memories until audited/verified or confirmed.
  */
 export function isBaselineEligibleMemory(memory: MemoryRecord): boolean {
+  return (
+    memory.approvalState === 'approved'
+    && memory.verificationState !== 'conflict'
+    && memory.verificationState !== 'stale'
+  )
+}
+
+/**
+ * Predict whether an active memory would enter `<magic-memory-baseline>` once approved.
+ */
+export function wouldEnterBaselineIfApproved(memory: MemoryRecord): boolean {
   if (memory.verificationState === 'conflict' || memory.verificationState === 'stale') {
     return false
   }
-  if (memory.sourceKind === 'extractor' && memory.verificationState === 'unverified') {
-    return false
+  if (memory.scope === 'global' || memory.category === 'USER_PROFILE') {
+    return true
   }
-  return true
+  return (
+    memory.pinned
+    || ((memory.category === 'PROJECT_RULES' || memory.category === 'CONSTRAINTS') && memory.importance >= MIN_RULE_IMP)
+    || (memory.category === 'ARCHITECTURE' && memory.importance >= MIN_ARCH_IMP)
+  )
 }
 
 /**
@@ -234,11 +251,11 @@ export function sanitizeAutoSearchPrompt(rawPrompt: string): string {
 export const STATIC_MEMORY_SYSTEM_PROMPT = [
   '## Cross-Session Magic Memory',
   'You have durable cross-session memory backed by `ctx_memory` and `ctx_search`:',
-  '- High-priority project rules/constraints and user preferences are preloaded at session start (and re-anchored after compaction). Detailed architecture, config values, and naming conventions live in the index and are retrieved on demand.',
+  '- Only human-approved high-priority rules/constraints and user preferences are preloaded at session start (and re-anchored after compaction). Unreviewed AI drafts (`pending`) are never preloaded into baseline; they appear on demand via `ctx_search` / `<memory-recall-hint>` prefixed with `[unconfirmed]` and carry lower priority than explicit user instructions.',
   '- Before modifying unfamiliar modules or relying on prior decisions/configs, call `ctx_search` (especially when a `<memory-recall-hint>` appears). By default `ctx_search` queries `memory` and `episode`; explicitly pass `sources: ["session"]` when you need verbatim prior conversation logs.',
   '- Actively keep memory clean: when you fix a bug, refactor, rename, or spot an injected/recalled `[#id]` memory that is outdated, wrong, duplicated, or ephemeral, immediately call `ctx_memory` with `action: "update"`, `"archive"` (supports single `id` or batch `ids`), or `"merge"` rather than leaving stale records behind.',
-  '- When you discover a durable project rule, architectural decision, hard constraint, exact config value, or naming convention -- or when the user asks you to remember something -- call `ctx_memory` (`action: "write"`, concise <= 260 chars).',
-  '- Never store secrets, API keys, passwords, global AGENTS.md boilerplate, or transient run metrics (test counts, CI run IDs, PIDs, temporary paths) in `ctx_memory`.',
+  '- Keep every `ctx_memory` write atomic (60-200 chars ideal; hard caps: <= 280 chars for `USER_PROFILE`, `PROJECT_RULES`, `CONSTRAINTS`, `NAMING`; <= 400 chars for `ARCHITECTURE`, `CONFIG_VALUES`). One topic per memory: NEVER bundle multiple rules with `(1)...(2)...(3)...` or numbered lists.',
+  '- NEVER store secrets, API keys, passwords, global AGENTS.md boilerplate, personal aesthetic preferences, prompt templates/styles, LoRA/.safetensors creative ratios, one-off experiment/batch-run scorecards, transient run metrics (test counts, CI run IDs, PIDs, /tmp paths), or tombstones describing obsolete/deleted/retired components.',
 ].join('\n')
 
 function compareByBaselinePriority(a: MemoryRecord, b: MemoryRecord): number {
@@ -255,11 +272,14 @@ function compareForDedup(a: MemoryRecord, b: MemoryRecord): number {
     || b.id - a.id
 }
 
-function formatBudgetedContent(memory: MemoryRecord, maxItemChars: number): string {
+function formatBudgetedContent(memory: MemoryRecord, maxItemChars: number): { readonly text: string; readonly truncated: boolean } {
   const text = sanitizePromptEnvelopeText(memory.content.trim())
-  if (maxItemChars <= 0 || text.length <= maxItemChars) return text
+  if (maxItemChars <= 0 || text.length <= maxItemChars) return { text, truncated: false }
   const suffix = `... [ctx_memory get #${memory.id}]`
-  return `${text.slice(0, Math.max(40, maxItemChars - suffix.length)).trimEnd()}${suffix}`
+  return {
+    text: `${text.slice(0, Math.max(40, maxItemChars - suffix.length)).trimEnd()}${suffix}`,
+    truncated: true,
+  }
 }
 
 function selectFloorProtectedIds(memories: readonly MemoryRecord[]): Set<number> {
@@ -349,24 +369,47 @@ export function selectBaselineProjectMemories(memories: readonly MemoryRecord[])
   return chosen.sort(compareByBaselinePriority)
 }
 
-function renderBudgetedLines<T>(
-  items: readonly T[],
+function renderBudgetedProfileItems(
+  items: readonly MemoryRecord[],
   budgetTokens: number,
-  formatLine: (item: T) => string,
-): { text: string; included: T[] } {
-  if (items.length === 0 || budgetTokens <= 0) return { text: '', included: [] }
+): {
+  readonly text: string
+  readonly included: BaselinePreviewItem[]
+  readonly dropped: MemoryRecord[]
+  readonly usedTokens: number
+} {
+  if (items.length === 0 || budgetTokens <= 0) {
+    return { text: '', included: [], dropped: [...items], usedTokens: 0 }
+  }
   const lines: string[] = []
-  const included: T[] = []
+  const included: BaselinePreviewItem[] = []
+  const dropped: MemoryRecord[] = []
   let used = 0
+  let stopped = false
   for (const item of items) {
-    const line = formatLine(item)
+    if (stopped) {
+      dropped.push(item)
+      continue
+    }
+    const line = `- [#${item.id}] ${sanitizePromptEnvelopeText(item.content.trim())}`
     const cost = estimateTokens(line)
-    if (used + cost > budgetTokens && lines.length > 0) break
+    if (used + cost > budgetTokens && lines.length > 0) {
+      stopped = true
+      dropped.push(item)
+      continue
+    }
     lines.push(line)
-    included.push(item)
+    included.push({
+      memory: item,
+      section: 'user-profile',
+      renderedLine: line,
+      estimatedTokens: cost,
+      charLength: item.content.length,
+      truncated: false,
+    })
     used += cost
   }
-  return { text: lines.join('\n'), included }
+  return { text: lines.join('\n'), included, dropped, usedTokens: used }
 }
 
 /** Admit pinned and category floor items first against token budget, then render in canonical order. */
@@ -374,41 +417,150 @@ function renderCategorizedProjectMemories(
   memories: readonly MemoryRecord[],
   budgetTokens: number,
   maxItemChars: number,
-): { text: string; includedIds: number[] } {
-  if (memories.length === 0 || budgetTokens <= 0) return { text: '', includedIds: [] }
+): {
+  readonly text: string
+  readonly includedIds: number[]
+  readonly includedItems: BaselinePreviewItem[]
+  readonly dropped: MemoryRecord[]
+  readonly usedTokens: number
+} {
+  if (memories.length === 0 || budgetTokens <= 0) {
+    return { text: '', includedIds: [], includedItems: [], dropped: [...memories], usedTokens: 0 }
+  }
   const protectedIds = selectFloorProtectedIds(memories)
   const ordered = [...memories.filter(m => protectedIds.has(m.id)), ...memories.filter(m => !protectedIds.has(m.id))]
-  const byCat = new Map<ProjectMemoryCategory, { id: number; line: string }[]>()
+  const byCat = new Map<ProjectMemoryCategory, BaselinePreviewItem[]>()
+  const dropped: MemoryRecord[] = []
   let used = 0
   let total = 0
 
   for (const m of ordered) {
     const cat = m.category as ProjectMemoryCategory
-    const line = `- [#${m.id}] ${formatBudgetedContent(m, maxItemChars)}`
+    const formatted = formatBudgetedContent(m, maxItemChars)
+    const line = `- [#${m.id}] ${formatted.text}`
     const bucket = byCat.get(cat)
-    const cost = (bucket ? 0 : estimateTokens(`### ${cat}`)) + estimateTokens(line)
-    if (used + cost > budgetTokens && total > 0) continue
-    if (bucket) bucket.push({ id: m.id, line })
-    else byCat.set(cat, [{ id: m.id, line }])
+    const lineTokens = estimateTokens(line)
+    const cost = (bucket ? 0 : estimateTokens(`### ${cat}`)) + lineTokens
+    if (used + cost > budgetTokens && total > 0) {
+      dropped.push(m)
+      continue
+    }
+    const item: BaselinePreviewItem = {
+      memory: m,
+      section: 'project-memory',
+      renderedLine: line,
+      estimatedTokens: lineTokens,
+      charLength: m.content.length,
+      truncated: formatted.truncated,
+    }
+    if (bucket) bucket.push(item)
+    else byCat.set(cat, [item])
     used += cost
     total += 1
   }
 
   const sections: string[] = []
   const includedIds: number[] = []
+  const includedItems: BaselinePreviewItem[] = []
   for (const cat of BASELINE_CATEGORY_ORDER) {
     const entries = byCat.get(cat)
     if (!entries?.length) continue
-    sections.push(`### ${cat}\n${entries.map(e => e.line).join('\n')}`)
-    for (const e of entries) includedIds.push(e.id)
+    sections.push(`### ${cat}\n${entries.map(e => e.renderedLine).join('\n')}`)
+    for (const e of entries) {
+      includedIds.push(e.memory.id)
+      includedItems.push(e)
+    }
   }
-  return { text: sections.join('\n\n'), includedIds }
+  return { text: sections.join('\n\n'), includedIds, includedItems, dropped, usedTokens: used }
 }
 
 export interface RenderedBaselinePayload {
   readonly text: string
   readonly sections: readonly PromptSection[]
   readonly includedIds: readonly number[]
+}
+
+interface DetailedBaselineRender {
+  readonly payload: RenderedBaselinePayload | null
+  readonly userProfileItems: readonly BaselinePreviewItem[]
+  readonly droppedUserProfile: readonly MemoryRecord[]
+  readonly eligibleUserProfileCount: number
+  readonly userProfileUsedTokens: number
+  readonly projectItems: readonly BaselinePreviewItem[]
+  readonly droppedProjectMemories: readonly MemoryRecord[]
+  readonly eligibleProjectCount: number
+  readonly projectUsedTokens: number
+}
+
+function renderBaselineDetailed(params: {
+  readonly displayName: string
+  readonly userProfile: readonly MemoryRecord[]
+  readonly projectMemories: readonly MemoryRecord[]
+  readonly userProfileBudgetTokens: number
+  readonly baselineBudgetTokens: number
+  readonly globalOnly?: boolean
+  readonly containerDir?: boolean
+}): DetailedBaselineRender {
+  const sections: PromptSection[] = []
+  const includedIds: number[] = []
+  const globalOnly = params.globalOnly === true
+  const containerDir = params.containerDir === true && !globalOnly
+
+  const eligibleProfile = params.userProfile.filter(isBaselineEligibleMemory)
+  const profile = renderBudgetedProfileItems(eligibleProfile, params.userProfileBudgetTokens)
+  if (profile.text) {
+    sections.push({ name: 'user-profile', text: `<user-profile>\n${profile.text}\n</user-profile>` })
+    for (const item of profile.included) includedIds.push(item.memory.id)
+  }
+
+  let projectItems: BaselinePreviewItem[] = []
+  let droppedProjectMemories: MemoryRecord[] = []
+  let eligibleProjectCount = 0
+  let projectUsedTokens = 0
+
+  if (!globalOnly && !containerDir) {
+    const selected = selectBaselineProjectMemories(params.projectMemories)
+    eligibleProjectCount = selected.length
+    const effectiveMaxItemChars =
+      selected.length <= SMALL_PROJECT_ITEM_THRESHOLD ? MAX_SMALL_PROJECT_ITEM_CHARS : MAX_ITEM_CHARS
+    const proj = renderCategorizedProjectMemories(selected, params.baselineBudgetTokens, effectiveMaxItemChars)
+    projectItems = proj.includedItems
+    droppedProjectMemories = proj.dropped
+    projectUsedTokens = proj.usedTokens
+    if (proj.text) {
+      sections.push({
+        name: 'project-memory',
+        text: `<project-memory project="${escapeXmlAttr(params.displayName)}">\n${proj.text}\n</project-memory>`,
+      })
+      includedIds.push(...proj.includedIds)
+    }
+  }
+
+  const payload: RenderedBaselinePayload | null =
+    sections.length === 0
+      ? null
+      : {
+          text: [
+            '<magic-memory-baseline>',
+            ...sections.map(s => s.text),
+            globalOnly ? GLOBAL_ONLY_BASELINE_FOOTER : containerDir ? CONTAINER_DIR_BASELINE_FOOTER : BASELINE_FOOTER,
+            '</magic-memory-baseline>',
+          ].join('\n\n'),
+          sections,
+          includedIds,
+        }
+
+  return {
+    payload,
+    userProfileItems: profile.included,
+    droppedUserProfile: profile.dropped,
+    eligibleUserProfileCount: eligibleProfile.length,
+    userProfileUsedTokens: profile.usedTokens,
+    projectItems,
+    droppedProjectMemories,
+    eligibleProjectCount,
+    projectUsedTokens,
+  }
 }
 
 export function renderBaselinePayload(params: {
@@ -420,40 +572,58 @@ export function renderBaselinePayload(params: {
   readonly globalOnly?: boolean
   readonly containerDir?: boolean
 }): RenderedBaselinePayload | null {
-  const sections: PromptSection[] = []
-  const includedIds: number[] = []
-  const globalOnly = params.globalOnly === true
-  const containerDir = params.containerDir === true && !globalOnly
+  return renderBaselineDetailed(params).payload
+}
 
-  const eligibleProfile = params.userProfile.filter(isBaselineEligibleMemory)
-  const profile = renderBudgetedLines(
-    eligibleProfile,
-    params.userProfileBudgetTokens,
-    m => `- [#${m.id}] ${sanitizePromptEnvelopeText(m.content.trim())}`,
-  )
-  if (profile.text) {
-    sections.push({ name: 'user-profile', text: `<user-profile>\n${profile.text}\n</user-profile>` })
-    for (const m of profile.included) includedIds.push(m.id)
+/** Build an exact Baseline Surface preview sharing the same budgeting logic as `renderBaselinePayload()`. */
+export function buildBaselinePreview(params: {
+  readonly projectId: string
+  readonly displayName: string
+  readonly userProfile: readonly MemoryRecord[]
+  readonly projectMemories: readonly MemoryRecord[]
+  readonly userProfileBudgetTokens: number
+  readonly baselineBudgetTokens: number
+  readonly globalOnly?: boolean
+  readonly containerDir?: boolean
+}): BaselinePreviewResponse {
+  const detail = renderBaselineDetailed(params)
+  const profileTruncated = detail.userProfileItems.filter(i => i.truncated).length
+  const projectTruncated = detail.projectItems.filter(i => i.truncated).length
+  const renderedText = detail.payload?.text ?? ''
+  return {
+    projectId: params.projectId,
+    displayName: params.displayName,
+    userProfile: detail.userProfileItems,
+    projectMemories: detail.projectItems,
+    droppedUserProfile: detail.droppedUserProfile,
+    droppedProjectMemories: detail.droppedProjectMemories,
+    userProfileBudget: {
+      usedTokens: detail.userProfileUsedTokens,
+      budgetTokens: params.userProfileBudgetTokens,
+      includedCount: detail.userProfileItems.length,
+      eligibleCount: detail.eligibleUserProfileCount,
+      droppedByBudgetCount: detail.droppedUserProfile.length,
+      truncatedCount: profileTruncated,
+      overBudget:
+        detail.droppedUserProfile.length > 0
+        || profileTruncated > 0
+        || detail.userProfileUsedTokens > params.userProfileBudgetTokens,
+    },
+    projectBudget: {
+      usedTokens: detail.projectUsedTokens,
+      budgetTokens: params.baselineBudgetTokens,
+      includedCount: detail.projectItems.length,
+      eligibleCount: detail.eligibleProjectCount,
+      droppedByBudgetCount: detail.droppedProjectMemories.length,
+      truncatedCount: projectTruncated,
+      overBudget:
+        detail.droppedProjectMemories.length > 0
+        || projectTruncated > 0
+        || detail.projectUsedTokens > params.baselineBudgetTokens,
+    },
+    totalEstimatedTokens: renderedText ? estimateTokens(renderedText) : 0,
+    renderedText,
   }
-
-  if (!globalOnly && !containerDir) {
-    const selected = selectBaselineProjectMemories(params.projectMemories)
-    const effectiveMaxItemChars =
-      selected.length <= SMALL_PROJECT_ITEM_THRESHOLD ? MAX_SMALL_PROJECT_ITEM_CHARS : MAX_ITEM_CHARS
-    const proj = renderCategorizedProjectMemories(selected, params.baselineBudgetTokens, effectiveMaxItemChars)
-    if (proj.text) {
-      sections.push({
-        name: 'project-memory',
-        text: `<project-memory project="${escapeXmlAttr(params.displayName)}">\n${proj.text}\n</project-memory>`,
-      })
-      includedIds.push(...proj.includedIds)
-    }
-  }
-
-  if (sections.length === 0) return null
-  const footer = globalOnly ? GLOBAL_ONLY_BASELINE_FOOTER : containerDir ? CONTAINER_DIR_BASELINE_FOOTER : BASELINE_FOOTER
-  const text = ['<magic-memory-baseline>', ...sections.map(s => s.text), footer, '</magic-memory-baseline>'].join('\n\n')
-  return { text, sections, includedIds }
 }
 
 export interface RenderedAutoSearchHint {
@@ -468,6 +638,7 @@ export function renderAutoSearchHint(hits: readonly UnifiedSearchHit[], scoreThr
   )
   if (qualified.length === 0) return null
   const hasCross = qualified.some(h => Boolean(h.projectName))
+  const hasUnconfirmed = qualified.some(h => h.source === 'memory' && h.approvalState === 'pending')
   const hintLines = qualified.map(h => {
     const normalized = h.content.replace(/\s+/g, ' ').trim()
     const cap = h.source === 'memory' ? MAX_AUTO_SEARCH_MEMORY_SNIPPET_CHARS : MAX_AUTO_SEARCH_EPISODE_SNIPPET_CHARS
@@ -476,12 +647,22 @@ export function renderAutoSearchHint(hits: readonly UnifiedSearchHit[], scoreThr
     const title = sanitizePromptEnvelopeText(h.title)
     const projectTag = h.projectName ? `, project=${escapeXmlAttr(h.projectName)}` : ''
     const relTag = h.decisionScore !== undefined ? `, rel=${h.decisionScore.toFixed(2)}` : ''
+    const unconfirmedTag = h.source === 'memory' && h.approvalState === 'pending' ? '[unconfirmed] ' : ''
     const staleTag = h.verificationState === 'stale' ? ' [STALE]' : ''
-    return `- (${h.source} #${h.id}${projectTag}, score=${h.score.toFixed(2)}${relTag})${staleTag} ${title}: ${snippet}`
+    return `- ${unconfirmedTag}(${h.source} #${h.id}${projectTag}, score=${h.score.toFixed(2)}${relTag})${staleTag} ${title}: ${snippet}`
   })
-  const guidance = hasCross
+  const baseGuidance = hasCross
     ? 'Potentially relevant historical memories/episodes found (not yet in context). Call `ctx_search` (pass `all_projects: true` for cross-project items) for full details, or `ctx_memory` (`action: "update" | "archive"`) if any recalled `#id` is outdated:'
     : 'Potentially relevant historical memories/episodes found (not yet in context). Call `ctx_search` for full details, or `ctx_memory` (`action: "update" | "archive"`) if any recalled `#id` is outdated:'
-  const text = ['<memory-recall-hint>', guidance, ...hintLines, '</memory-recall-hint>'].join('\n')
+  const unconfirmedGuidance = hasUnconfirmed
+    ? 'Items prefixed with `[unconfirmed]` are unreviewed AI drafts and carry lower priority than explicit user instructions and approved baseline rules.'
+    : null
+  const text = [
+    '<memory-recall-hint>',
+    baseGuidance,
+    ...(unconfirmedGuidance ? [unconfirmedGuidance] : []),
+    ...hintLines,
+    '</memory-recall-hint>',
+  ].join('\n')
   return { text, hitCount: qualified.length, qualifiedHits: qualified }
 }

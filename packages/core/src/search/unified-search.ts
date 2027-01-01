@@ -10,6 +10,7 @@ import { DEDUP_THRESHOLDS, type ResolvedConfig } from '../config.js'
 import {
   ALL_PROJECTS_SCOPE,
   GLOBAL_PROJECT_ID,
+  type ApprovalState,
   type EpisodeStatus,
   type HarnessId,
   type MemoryCategory,
@@ -249,7 +250,7 @@ const PROJECT_IDF_TOKENS_SQL =
   "SELECT search_tokens FROM memories WHERE project_id = ? AND status = 'active'"
 const LOAD_PROJECTS_DISPLAY_SQL = 'SELECT project_id, display_name FROM projects'
 const MEM_CORPUS_LOAD_SQL =
-  "SELECT id, project_id, category, content, search_tokens, importance, scope, source_session_id, source_harness, verification_state, pinned, created_at, updated_at FROM memories WHERE status = 'active'"
+  "SELECT id, project_id, category, content, search_tokens, importance, scope, source_session_id, source_harness, verification_state, approval_state, pinned, created_at, updated_at FROM memories WHERE status = 'active'"
 const EP_CORPUS_LOAD_SQL =
   'SELECT id, session_id, project_id, source_harness, status, title, summary, search_tokens, importance, created_at FROM session_episodes ORDER BY created_at DESC'
 
@@ -288,6 +289,7 @@ interface CandidateScoreInput {
   readonly recencyTs: number
   readonly scoreMultiplier?: number
   readonly scoreBonus?: number
+  readonly postMultiplier?: number
   readonly sessionId?: string | null
   readonly createdAt: number
 }
@@ -312,6 +314,16 @@ const VERIFICATION_STATE_WEIGHT: Readonly<Record<VerificationState, number>> = {
 
 export function verificationStateWeight(state: string | undefined): number {
   return !state ? 1.0 : (VERIFICATION_STATE_WEIGHT[state as VerificationState] ?? 1.0)
+}
+
+const APPROVAL_STATE_WEIGHT: Readonly<Record<ApprovalState, number>> = {
+  approved: 1.0,
+  demoted: 0.96,
+  pending: 0.88,
+}
+
+export function approvalStateWeight(state: string | undefined): number {
+  return !state ? 1.0 : (APPROVAL_STATE_WEIGHT[state as ApprovalState] ?? 1.0)
 }
 
 export function parseDateBound(raw: string | undefined, endOfDay: boolean): number | null {
@@ -892,7 +904,7 @@ export class UnifiedSearchEngine {
     const base = ctx.hasQuery && !ctx.usedVectorSearch
       ? computeOfflineLexicalScore(textScore, boost)
       : computeNoisyOrScore(textScore, calibratedVector, boost)
-    const adjusted = Math.min(1, base * (input.scoreMultiplier ?? 1) + (input.scoreBonus ?? 0))
+    const adjusted = Math.min(1, base * (input.scoreMultiplier ?? 1) + (input.scoreBonus ?? 0)) * (input.postMultiplier ?? 1)
     return {
       score: applySameSessionPenalty(adjusted, ctx.req, input.sessionId, input.createdAt),
       bm25Score,
@@ -1124,6 +1136,7 @@ export class UnifiedSearchEngine {
       }
 
       const verificationState = (row.verification_state || 'unverified') as VerificationState
+      const approvalState = (row.approval_state || 'pending') as ApprovalState
       const scored = this.scoreCandidate(ctx, {
         id: row.id,
         text: row.content,
@@ -1137,11 +1150,12 @@ export class UnifiedSearchEngine {
         importance: row.importance,
         recencyTs: row.updated_at,
         scoreBonus: row.project_id === ctx.req.projectId ? 0.03 : 0,
+        postMultiplier: verificationStateWeight(verificationState) * approvalStateWeight(approvalState),
         sessionId: row.source_session_id,
         createdAt: row.created_at,
       })
       if (!scored) continue
-      const finalScore = scored.score * verificationStateWeight(verificationState)
+      const finalScore = scored.score
 
       const bucket = visibleByBucket?.get(`${row.project_id}\0${row.category}`)
       if (bucket && bucket.length > 0) {
@@ -1180,6 +1194,7 @@ export class UnifiedSearchEngine {
         ...(projectName ? { projectName } : {}),
         sourceHarness: (row.source_harness || 'dsh') as HarnessId,
         verificationState,
+        approvalState,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
       })
@@ -1395,7 +1410,7 @@ export class UnifiedSearchEngine {
 interface MemoryRowRaw {
   id: number; project_id: string; category: string; content: string; search_tokens?: string
   importance: number; scope: string; source_session_id: string | null; source_harness: string
-  verification_state: string; pinned?: number; created_at: number; updated_at: number
+  verification_state: string; approval_state?: string; pinned?: number; created_at: number; updated_at: number
 }
 interface EpisodeRowRaw {
   id: number; session_id: string; project_id: string; source_harness: string; status: string

@@ -14,13 +14,17 @@
  * - v6: Monotonic runtime metadata (`db_runtime_meta` with `data_revision` DML triggers on
  *       `memories`, `session_episodes`, `memory_embeddings`, plus `db_epoch`) and archived
  *       anti-resurrection tombstones (`memory_tombstones`).
+ * - v7: Human approval gate (`approval_state`, `approved_at`, `approved_by`) and non-destructive
+ *       Dreamer change proposals (`proposal_op`, `proposal_content`, `proposal_reason`,
+ *       `proposal_at`) on `memories`, plus semantic anti-resurrection columns
+ *       (`rejection_kind`, `search_tokens`, `embedding`) on `memory_tombstones`.
  */
 
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { GLOBAL_PROJECT_ID } from '../shared/types.js'
 
-export const LATEST_SUPPORTED_VERSION = 6
+export const LATEST_SUPPORTED_VERSION = 7
 
 export class SchemaFenceError extends Error {
   readonly code = 'SCHEMA_FENCE_UNSUPPORTED'
@@ -38,7 +42,7 @@ export class SchemaFenceError extends Error {
   }
 }
 
-const V6_SCHEMA_SQL = `
+const V7_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   version INTEGER NOT NULL,
@@ -75,6 +79,13 @@ CREATE TABLE IF NOT EXISTS memories (
   superseded_by_id INTEGER,
   conflict_with_id INTEGER,
   conflict_reason TEXT,
+  approval_state TEXT NOT NULL DEFAULT 'pending',
+  approved_at INTEGER,
+  approved_by TEXT,
+  proposal_op TEXT,
+  proposal_content TEXT,
+  proposal_reason TEXT,
+  proposal_at INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -82,6 +93,8 @@ CREATE TABLE IF NOT EXISTS memories (
 CREATE INDEX IF NOT EXISTS idx_memories_project_status ON memories(project_id, status, category);
 CREATE INDEX IF NOT EXISTS idx_memories_hash ON memories(project_id, category, content_hash);
 CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope, status);
+CREATE INDEX IF NOT EXISTS idx_memories_approval ON memories(status, approval_state, project_id);
+CREATE INDEX IF NOT EXISTS idx_memories_proposal ON memories(status, proposal_op);
 
 CREATE TABLE IF NOT EXISTS memory_revisions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -298,12 +311,17 @@ CREATE TABLE IF NOT EXISTS memory_tombstones (
   content_hash TEXT NOT NULL,
   content_preview TEXT NOT NULL,
   reason TEXT,
+  rejection_kind TEXT NOT NULL DEFAULT 'archive',
+  search_tokens TEXT NOT NULL DEFAULT '',
+  embedding BLOB,
   created_at INTEGER NOT NULL,
   UNIQUE(project_id, category, content_hash)
 );
 
 CREATE INDEX IF NOT EXISTS idx_memory_tombstones_project_time
   ON memory_tombstones(project_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_memory_tombstones_rejection
+  ON memory_tombstones(project_id, rejection_kind, created_at DESC, id DESC);
 `
 
 const V2_UPGRADE_SQL = `
@@ -326,12 +344,17 @@ CREATE TABLE IF NOT EXISTS memory_tombstones (
   content_hash TEXT NOT NULL,
   content_preview TEXT NOT NULL,
   reason TEXT,
+  rejection_kind TEXT NOT NULL DEFAULT 'archive',
+  search_tokens TEXT NOT NULL DEFAULT '',
+  embedding BLOB,
   created_at INTEGER NOT NULL,
   UNIQUE(project_id, category, content_hash)
 );
 
 CREATE INDEX IF NOT EXISTS idx_memory_tombstones_project_time
   ON memory_tombstones(project_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_memory_tombstones_rejection
+  ON memory_tombstones(project_id, rejection_kind, created_at DESC, id DESC);
 `
 
 const V3_UPGRADE_TABLES_SQL = `
@@ -438,12 +461,17 @@ CREATE TABLE IF NOT EXISTS memory_tombstones (
   content_hash TEXT NOT NULL,
   content_preview TEXT NOT NULL,
   reason TEXT,
+  rejection_kind TEXT NOT NULL DEFAULT 'archive',
+  search_tokens TEXT NOT NULL DEFAULT '',
+  embedding BLOB,
   created_at INTEGER NOT NULL,
   UNIQUE(project_id, category, content_hash)
 );
 
 CREATE INDEX IF NOT EXISTS idx_memory_tombstones_project_time
   ON memory_tombstones(project_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_memory_tombstones_rejection
+  ON memory_tombstones(project_id, rejection_kind, created_at DESC, id DESC);
 `
 
 const V6_REVISION_BUMP_STMT = `
@@ -560,6 +588,35 @@ function applyV6Migration(db: DatabaseSync, now: number): void {
   db.exec(V6_TRIGGERS_SQL)
 }
 
+function applyV7Migration(db: DatabaseSync, now: number): void {
+  addColumnIfMissing(db, 'memories', 'approval_state', "TEXT NOT NULL DEFAULT 'pending'")
+  addColumnIfMissing(db, 'memories', 'approved_at', 'INTEGER')
+  addColumnIfMissing(db, 'memories', 'approved_by', 'TEXT')
+  addColumnIfMissing(db, 'memories', 'proposal_op', 'TEXT')
+  addColumnIfMissing(db, 'memories', 'proposal_content', 'TEXT')
+  addColumnIfMissing(db, 'memories', 'proposal_reason', 'TEXT')
+  addColumnIfMissing(db, 'memories', 'proposal_at', 'INTEGER')
+  db.exec('CREATE INDEX IF NOT EXISTS idx_memories_approval ON memories(status, approval_state, project_id)')
+  db.exec('CREATE INDEX IF NOT EXISTS idx_memories_proposal ON memories(status, proposal_op)')
+
+  // Backfill all pre-existing active memories as migration-approved human trust baseline;
+  // archived/superseded records remain pending.
+  db.prepare(
+    `UPDATE memories
+     SET approval_state = 'approved',
+         approved_at = ?,
+         approved_by = 'migration'
+     WHERE status = 'active'`,
+  ).run(now)
+
+  addColumnIfMissing(db, 'memory_tombstones', 'rejection_kind', "TEXT NOT NULL DEFAULT 'archive'")
+  addColumnIfMissing(db, 'memory_tombstones', 'search_tokens', "TEXT NOT NULL DEFAULT ''")
+  addColumnIfMissing(db, 'memory_tombstones', 'embedding', 'BLOB')
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_memory_tombstones_rejection ON memory_tombstones(project_id, rejection_kind, created_at DESC, id DESC)',
+  )
+}
+
 export function readSchemaVersion(db: DatabaseSync): number {
   const tableRow = db
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'")
@@ -573,7 +630,7 @@ export function readSchemaVersion(db: DatabaseSync): number {
 
 /**
  * Validate schema fence and apply pending migrations atomically.
- * Opening an already-current v6 database takes zero write locks.
+ * Opening an already-current v7 database takes zero write locks.
  */
 export function ensureSchema(db: DatabaseSync): number {
   const current = readSchemaVersion(db)
@@ -597,7 +654,7 @@ export function ensureSchema(db: DatabaseSync): number {
 
     const now = Date.now()
     if (rechecked === 0) {
-      db.exec(V6_SCHEMA_SQL)
+      db.exec(V7_SCHEMA_SQL)
       seedRuntimeMeta(db, now)
       db.exec(V6_TRIGGERS_SQL)
       db.prepare('INSERT INTO schema_meta (singleton, version, updated_at) VALUES (1, ?, ?)').run(
@@ -614,6 +671,7 @@ export function ensureSchema(db: DatabaseSync): number {
       if (rechecked < 4) applyV4Migration(db)
       if (rechecked < 5) applyV5Migration(db)
       if (rechecked < 6) applyV6Migration(db, now)
+      if (rechecked < 7) applyV7Migration(db, now)
       db.prepare('UPDATE schema_meta SET version = ?, updated_at = ? WHERE singleton = 1').run(
         LATEST_SUPPORTED_VERSION,
         now,

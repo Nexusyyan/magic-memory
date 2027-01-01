@@ -10,6 +10,7 @@ import {
   DREAM_TASK_NAMES,
   GLOBAL_PROJECT_ID,
   MEMORY_CATEGORIES,
+  type ApprovalState,
   type ConflictResolutionAction,
   type DecisionConfig,
   type DreamTaskName,
@@ -20,6 +21,7 @@ import {
   type MemoryStatus,
   type MemoryVerificationFilter,
   type MutationActor,
+  type ReviewBucket,
   type RpcResponseEnvelope,
   type SearchSource,
   type SharedLlmConfig,
@@ -33,6 +35,8 @@ const VALID_CATEGORIES = new Set<string>(MEMORY_CATEGORIES)
 const VALID_DREAM_TASKS = new Set<string>(DREAM_TASK_NAMES)
 const VALID_SEARCH_SOURCES = new Set<string>(['memory', 'episode', 'session'])
 const VALID_VERIFICATION_FILTERS = new Set<string>(['unverified', 'verified', 'stale', 'conflict', 'needs_review'])
+const VALID_APPROVAL_STATES = new Set<string>(['pending', 'approved', 'demoted'])
+const VALID_REVIEW_BUCKETS = new Set<string>(['all', 'pending', 'proposals', 'issues'])
 const VALID_CONFLICT_RESOLUTIONS = new Set<string>(['keep_current', 'archive_current', 'keep_counterpart', 'mark_verified'])
 
 /** Privileged administrative RPC actions gated by `RpcDispatchResolvers.allowAdminRpc`. */
@@ -66,6 +70,12 @@ const AUDITED_RPC_MUTATION_OPS: ReadonlySet<string> = new Set<string>([
   'memories.revert',
   'memories.unmerge',
   'memories.resolveConflict',
+  'review.approve',
+  'review.demote',
+  'review.reject',
+  'review.acceptProposal',
+  'review.dismissProposal',
+  'review.suppressionsRemove',
   'extract.now',
   'dreamer.run',
   'snapshots.create',
@@ -103,6 +113,18 @@ const asRecord = (p: unknown): Record<string, unknown> => (typeof p === 'object'
 const nonEmptyStr = (v: unknown): string | undefined => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined)
 const finiteNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
 const parsePositiveIntId = (v: unknown): number | null => (Number.isInteger(Number(v)) && Number(v) > 0 ? Number(v) : null)
+const parsePositiveIntIdList = (body: Record<string, unknown>): number[] => {
+  const out: number[] = []
+  const single = parsePositiveIntId(body['id'])
+  if (single !== null) out.push(single)
+  if (Array.isArray(body['ids'])) {
+    for (const item of body['ids']) {
+      const parsed = parsePositiveIntId(item)
+      if (parsed !== null) out.push(parsed)
+    }
+  }
+  return Array.from(new Set(out))
+}
 const asLlmDraft = (v: unknown) =>
   typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Partial<SharedLlmConfig> & { clearApiKey?: boolean }) : undefined
 
@@ -182,7 +204,14 @@ export async function dispatchMagicMemoryAction(
   const result = await dispatchMagicMemoryActionInner(engine, endpoint, op, payload, signal, extraResolvers)
   if (result.ok && AUDITED_RPC_MUTATION_OPS.has(op)) {
     const body = asRecord(payload)
-    const objId = body['id'] ?? body['filename'] ?? body['projectId'] ?? body['sessionId'] ?? null
+    const idsList = Array.isArray(body['ids']) ? body['ids'].filter(v => Number.isInteger(Number(v)) && Number(v) > 0) : []
+    const objId =
+      body['id']
+      ?? (idsList.length > 0 ? idsList.join(',') : null)
+      ?? body['filename']
+      ?? body['projectId']
+      ?? body['sessionId']
+      ?? null
     emitAuditEvent({
       source: 'gui',
       action: `rpc.${op}`,
@@ -219,6 +248,8 @@ async function dispatchMagicMemoryActionInner(
           ? (body['category'] as MemoryCategory) : undefined
         const verificationState = typeof body['verificationState'] === 'string' && VALID_VERIFICATION_FILTERS.has(body['verificationState'])
           ? (body['verificationState'] as MemoryVerificationFilter) : undefined
+        const approvalState = typeof body['approvalState'] === 'string' && VALID_APPROVAL_STATES.has(body['approvalState'])
+          ? (body['approvalState'] as ApprovalState) : undefined
         return ok({
           projectId,
           memories: engine.listMemories({
@@ -227,6 +258,7 @@ async function dispatchMagicMemoryActionInner(
             status: (body['status'] as MemoryStatus | 'all' | undefined) ?? 'active',
             category,
             verificationState,
+            approvalState,
             limit: typeof body['limit'] === 'number' ? body['limit'] : 200,
           }),
         })
@@ -374,6 +406,130 @@ async function dispatchMagicMemoryActionInner(
           allowGlobalMutation: true,
           actor: buildUserActor(body, sessionId, extraResolvers),
         }))
+      }
+      case 'review.list': {
+        const rawProjectId = nonEmptyStr(body['projectId'])
+        const rawCwd = nonEmptyStr(body['cwd'])
+        let scopedProjectId: string = ALL_PROJECTS_SCOPE
+        if (rawProjectId && rawProjectId !== ALL_PROJECTS_SCOPE) {
+          scopedProjectId = rawProjectId
+        } else if (!rawProjectId && rawCwd) {
+          scopedProjectId = (await resolveProjectFromPayload(engine, body, extraResolvers)).projectId
+        }
+        const rawBucket = nonEmptyStr(body['bucket'])
+        if (rawBucket && !VALID_REVIEW_BUCKETS.has(rawBucket)) {
+          return fail(
+            'magic-memory/invalid-bucket',
+            `Invalid review bucket "${rawBucket}". Expected one of: all, pending, proposals, issues`,
+          )
+        }
+        const limit = finiteNum(body['limit'])
+        return ok(engine.listReviewQueue({
+          projectId: scopedProjectId,
+          bucket: (rawBucket as ReviewBucket | undefined) ?? 'all',
+          ...(limit !== undefined ? { limit } : {}),
+        }))
+      }
+      case 'review.baselinePreview': {
+        const { projectId } = await resolveProjectFromPayload(engine, body, extraResolvers)
+        return ok(engine.previewBaseline(projectId))
+      }
+      case 'review.approve': {
+        const ids = parsePositiveIntIdList(body)
+        if (ids.length === 0) return fail('magic-memory/invalid-id', 'At least one valid memory id is required')
+        const sessionId = nonEmptyStr(body['sessionId'])
+        const hasInlineEdit =
+          typeof body['content'] === 'string'
+          || typeof body['category'] === 'string'
+          || typeof body['importance'] === 'number'
+          || typeof body['pinned'] === 'boolean'
+        if (hasInlineEdit && typeof body['category'] === 'string' && !VALID_CATEGORIES.has(body['category'])) {
+          return fail('magic-memory/invalid-category', `Invalid category: ${body['category']}`)
+        }
+        const inlineEdit = hasInlineEdit
+          ? {
+              ...(typeof body['content'] === 'string' ? { content: body['content'] } : {}),
+              ...(typeof body['category'] === 'string' ? { category: body['category'] as MemoryCategory } : {}),
+              ...(typeof body['importance'] === 'number' ? { importance: body['importance'] } : {}),
+              ...(typeof body['pinned'] === 'boolean' ? { pinned: body['pinned'] } : {}),
+            }
+          : undefined
+        const memories = engine.approveMemories(
+          ids,
+          buildUserActor(body, sessionId, extraResolvers, 'approved from UI'),
+          inlineEdit,
+        )
+        return ok({
+          memories,
+          count: memories.length,
+          ...(memories.length === 1 ? { memory: memories[0] } : {}),
+        })
+      }
+      case 'review.demote': {
+        const ids = parsePositiveIntIdList(body)
+        if (ids.length === 0) return fail('magic-memory/invalid-id', 'At least one valid memory id is required')
+        const sessionId = nonEmptyStr(body['sessionId'])
+        const memories = engine.demoteMemories(
+          ids,
+          buildUserActor(body, sessionId, extraResolvers, 'demoted from UI'),
+        )
+        return ok({
+          memories,
+          count: memories.length,
+          ...(memories.length === 1 ? { memory: memories[0] } : {}),
+        })
+      }
+      case 'review.reject': {
+        const ids = parsePositiveIntIdList(body)
+        if (ids.length === 0) return fail('magic-memory/invalid-id', 'At least one valid memory id is required')
+        const sessionId = nonEmptyStr(body['sessionId'])
+        const reason = nonEmptyStr(body['reason']) ?? null
+        const memories = engine.rejectMemories(
+          ids,
+          reason,
+          buildUserActor(body, sessionId, extraResolvers, reason ?? 'rejected from UI'),
+        )
+        return ok({
+          memories,
+          count: memories.length,
+          ...(memories.length === 1 ? { memory: memories[0] } : {}),
+        })
+      }
+      case 'review.acceptProposal': {
+        const id = parsePositiveIntId(body['id'])
+        if (id === null) return fail('magic-memory/invalid-id', 'Valid memory id is required')
+        const sessionId = nonEmptyStr(body['sessionId'])
+        return ok({
+          memory: engine.acceptMemoryProposal(
+            id,
+            buildUserActor(body, sessionId, extraResolvers, 'accepted proposal from UI'),
+          ),
+        })
+      }
+      case 'review.dismissProposal': {
+        const id = parsePositiveIntId(body['id'])
+        if (id === null) return fail('magic-memory/invalid-id', 'Valid memory id is required')
+        const sessionId = nonEmptyStr(body['sessionId'])
+        return ok({
+          memory: engine.dismissMemoryProposal(
+            id,
+            buildUserActor(body, sessionId, extraResolvers, 'dismissed proposal from UI'),
+          ),
+        })
+      }
+      case 'review.suppressionsList': {
+        const rawProjectId = nonEmptyStr(body['projectId'])
+        const limit = finiteNum(body['limit'])
+        return ok({
+          suppressions: engine.listRejectionSuppressions(rawProjectId, limit),
+        })
+      }
+      case 'review.suppressionsRemove': {
+        const id = parsePositiveIntId(body['id'])
+        if (id === null) return fail('magic-memory/invalid-id', 'Valid suppression id is required')
+        const removed = engine.removeRejectionSuppression(id)
+        if (!removed) return fail('magic-memory/not-found', `Rejection suppression #${id} not found`)
+        return ok({ removed: true, id })
       }
       case 'revisions.recent': {
         const rawProjectId = nonEmptyStr(body['projectId'])

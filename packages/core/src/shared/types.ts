@@ -39,6 +39,23 @@ export const CATEGORY_PRIORITY: Readonly<Record<MemoryCategory, number>> = {
 export const GLOBAL_PROJECT_ID = '__global__'
 export const ALL_PROJECTS_SCOPE = '*'
 
+/** Hard atomic character length caps by category tier (single source of truth for Core & UI). */
+export const RULE_MEMORY_MAX_CHARS = 280
+export const TOPOLOGY_MEMORY_MAX_CHARS = 400
+
+export const MEMORY_CATEGORY_MAX_CHARS: Readonly<Record<MemoryCategory, number>> = {
+  USER_PROFILE: RULE_MEMORY_MAX_CHARS,
+  PROJECT_RULES: RULE_MEMORY_MAX_CHARS,
+  CONSTRAINTS: RULE_MEMORY_MAX_CHARS,
+  NAMING: RULE_MEMORY_MAX_CHARS,
+  ARCHITECTURE: TOPOLOGY_MEMORY_MAX_CHARS,
+  CONFIG_VALUES: TOPOLOGY_MEMORY_MAX_CHARS,
+}
+
+export function getMemoryMaxCharsForCategory(category: MemoryCategory): number {
+  return MEMORY_CATEGORY_MAX_CHARS[category] ?? RULE_MEMORY_MAX_CHARS
+}
+
 export const KNOWN_HARNESS_IDS = [
   'dsh',
   'agy',
@@ -68,6 +85,10 @@ export type EpisodeStatus = 'active' | 'cooling' | 'historic' | 'resolved'
 export type MemoryScope = 'project' | 'global'
 export type MemoryStatus = 'active' | 'archived' | 'superseded'
 export type MemorySourceKind = 'agent' | 'extractor' | 'dreamer' | 'user'
+export type ApprovalState = 'pending' | 'approved' | 'demoted'
+export type MemoryProposalOp = 'update' | 'archive'
+export type RejectionKind = 'archive' | 'human_reject'
+export type ReviewBucket = 'all' | 'pending' | 'proposals' | 'issues'
 export type VerificationState = 'unverified' | 'verified' | 'stale' | 'conflict'
 export type MemoryVerificationFilter = VerificationState | 'needs_review'
 export type MappingOrigin = 'unmapped' | 'dreamer' | 'file_independent' | 'host_rejected_fallback'
@@ -80,6 +101,12 @@ export type MemoryRevisionOp =
   | 'revert'
   | 'unmerge'
   | 'resolve_conflict'
+  | 'approve'
+  | 'demote'
+  | 'reject'
+  | 'propose'
+  | 'accept_proposal'
+  | 'dismiss_proposal'
 export type ConflictResolutionAction =
   | 'keep_current'
   | 'archive_current'
@@ -116,6 +143,13 @@ export interface MemoryRecord {
   readonly supersededById: number | null
   readonly conflictWithId?: number | null
   readonly conflictReason?: string | null
+  readonly approvalState: ApprovalState
+  readonly approvedAt: number | null
+  readonly approvedBy: 'user' | 'migration' | null
+  readonly proposalOp: MemoryProposalOp | null
+  readonly proposalContent: string | null
+  readonly proposalReason: string | null
+  readonly proposalAt: number | null
   readonly createdAt: number
   readonly updatedAt: number
 }
@@ -153,7 +187,79 @@ export interface MemoryTombstoneRecord {
   readonly contentHash: string
   readonly contentPreview: string
   readonly reason: string | null
+  readonly rejectionKind: RejectionKind
   readonly createdAt: number
+}
+
+export interface RejectionSuppressionRecord {
+  readonly id: number
+  readonly projectId: string
+  readonly projectName: string
+  readonly category: MemoryCategory
+  readonly contentHash: string
+  readonly contentPreview: string
+  readonly reason: string | null
+  readonly rejectionKind: RejectionKind
+  readonly hasEmbedding: boolean
+  readonly createdAt: number
+}
+
+export type ReviewQueueItemKind = 'pending' | 'proposal' | 'issue'
+
+export interface ReviewQueueItem {
+  readonly memory: MemoryRecord
+  readonly projectName: string
+  readonly kinds: readonly ReviewQueueItemKind[]
+  readonly primaryKind: ReviewQueueItemKind
+  readonly maxChars: number
+  readonly willEnterBaseline: boolean
+  readonly conflictCounterpart: MemoryRecord | null
+}
+
+export interface ReviewQueueCounts {
+  readonly all: number
+  readonly pending: number
+  readonly proposals: number
+  readonly issues: number
+}
+
+export interface ReviewQueueResponse {
+  readonly projectId: string
+  readonly bucket: ReviewBucket
+  readonly counts: ReviewQueueCounts
+  readonly items: readonly ReviewQueueItem[]
+}
+
+export interface BaselinePreviewItem {
+  readonly memory: MemoryRecord
+  readonly section: 'user-profile' | 'project-memory'
+  readonly renderedLine: string
+  readonly estimatedTokens: number
+  readonly charLength: number
+  readonly truncated: boolean
+}
+
+export interface BaselinePreviewSectionSummary {
+  readonly usedTokens: number
+  readonly budgetTokens: number
+  readonly includedCount: number
+  readonly eligibleCount: number
+  readonly droppedByBudgetCount: number
+  readonly truncatedCount: number
+  readonly overBudget: boolean
+}
+
+export interface BaselinePreviewResponse {
+  readonly projectId: string
+  readonly displayName: string
+  readonly userProfile: readonly BaselinePreviewItem[]
+  readonly projectMemories: readonly BaselinePreviewItem[]
+  readonly droppedUserProfile: readonly MemoryRecord[]
+  readonly droppedProjectMemories: readonly MemoryRecord[]
+  readonly userProfileBudget: BaselinePreviewSectionSummary
+  readonly projectBudget: BaselinePreviewSectionSummary
+  readonly totalEstimatedTokens: number
+  readonly renderedText: string
 }
 
 export interface MemoryHistoryResponse {
@@ -278,6 +384,7 @@ export interface UnifiedSearchHit {
   readonly sourceHarness?: HarnessId
   readonly episodeStatus?: EpisodeStatus
   readonly verificationState?: VerificationState
+  readonly approvalState?: ApprovalState
   readonly createdAt: number
   readonly updatedAt: number
 }
@@ -409,6 +516,8 @@ export interface MagicMemoryOverview {
   readonly activeMemoryCount: number
   readonly archivedMemoryCount: number
   readonly globalProfileCount: number
+  readonly pendingReviewCount: number
+  readonly proposalCount: number
   readonly episodeCount: number
   readonly embeddingProvider: EmbeddingProviderMode
   readonly embeddedMemoryCount: number
@@ -441,6 +550,17 @@ export interface WriteMemoryResult {
   readonly memory: MemoryRecord
   readonly nearDuplicates: readonly { id: number; similarity: number; preview: string }[]
   readonly blockedByTombstone?: boolean
+  readonly blockedReason?: string | null
+}
+
+export interface ProposeMemoryChangeInput {
+  readonly id: number
+  readonly projectId: string
+  readonly op: MemoryProposalOp
+  readonly content?: string
+  readonly reason: string
+  readonly allowGlobalMutation?: boolean
+  readonly actor?: MutationActor
 }
 
 export interface UpdateMemoryInput {

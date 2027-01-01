@@ -9,10 +9,12 @@ import { computeContentHash, computeNearDuplicateSimilarity } from '../search/to
 import {
   CATEGORY_PRIORITY,
   GLOBAL_PROJECT_ID,
+  type ApprovalState,
   type EpisodeStatus,
   type HarnessId,
   type MappingOrigin,
   type MemoryCategory,
+  type MemoryProposalOp,
   type MemoryRecord,
   type MemoryRevisionOp,
   type MemoryRevisionRecord,
@@ -23,10 +25,12 @@ import {
   type MergeProjectResult,
   type MutationActor,
   type ProjectRecord,
+  type RejectionKind,
   type SessionEpisodeRecord,
   type SessionTelemetryState,
   type VerificationState,
 } from '../shared/types.js'
+import type { RejectionSuppressionCandidate } from './memory-policy.js'
 
 export type SqlRow = Record<string, unknown>
 
@@ -277,6 +281,18 @@ export function mapProjectRow(r: SqlRow): ProjectRecord {
 }
 
 export function mapMemoryRow(r: SqlRow): MemoryRecord {
+  const rawApproval = optStr(r['approval_state'])
+  const approvalState: ApprovalState =
+    rawApproval === 'approved' || rawApproval === 'demoted' || rawApproval === 'pending'
+      ? rawApproval
+      : 'pending'
+  const rawApprovedBy = optStr(r['approved_by'])
+  const approvedBy: 'user' | 'migration' | null =
+    rawApprovedBy === 'user' || rawApprovedBy === 'migration' ? rawApprovedBy : null
+  const rawProposalOp = optStr(r['proposal_op'])
+  const proposalOp: MemoryProposalOp | null =
+    rawProposalOp === 'update' || rawProposalOp === 'archive' ? rawProposalOp : null
+
   return {
     id: Number(r['id']),
     projectId: String(r['project_id']),
@@ -298,6 +314,13 @@ export function mapMemoryRow(r: SqlRow): MemoryRecord {
     supersededById: optNum(r['superseded_by_id']),
     conflictWithId: optNum(r['conflict_with_id']),
     conflictReason: optStr(r['conflict_reason']),
+    approvalState,
+    approvedAt: optNum(r['approved_at']),
+    approvedBy,
+    proposalOp,
+    proposalContent: optStr(r['proposal_content']),
+    proposalReason: optStr(r['proposal_reason']),
+    proposalAt: optNum(r['proposal_at']),
     createdAt: Number(r['created_at']),
     updatedAt: Number(r['updated_at']),
   }
@@ -332,6 +355,8 @@ export function mapMemoryRevisionRow(r: SqlRow): MemoryRevisionRecord {
 }
 
 export function mapMemoryTombstoneRow(r: SqlRow): MemoryTombstoneRecord {
+  const rawKind = optStr(r['rejection_kind'])
+  const rejectionKind: RejectionKind = rawKind === 'human_reject' ? 'human_reject' : 'archive'
   return {
     id: Number(r['id']),
     projectId: String(r['project_id']),
@@ -339,6 +364,26 @@ export function mapMemoryTombstoneRow(r: SqlRow): MemoryTombstoneRecord {
     contentHash: String(r['content_hash']),
     contentPreview: String(r['content_preview'] ?? ''),
     reason: optStr(r['reason']),
+    rejectionKind,
+    createdAt: Number(r['created_at']),
+  }
+}
+
+export function mapRejectionSuppressionCandidateRow(r: SqlRow): RejectionSuppressionCandidate {
+  const rawKind = optStr(r['rejection_kind'])
+  const rejectionKind: RejectionKind = rawKind === 'human_reject' ? 'human_reject' : 'archive'
+  const rawEmb = r['embedding']
+  const embedding = rawEmb instanceof Uint8Array && rawEmb.byteLength >= 4 ? rawEmb : null
+  return {
+    id: Number(r['id']),
+    projectId: String(r['project_id']),
+    category: r['category'] as MemoryCategory,
+    contentHash: String(r['content_hash']),
+    contentPreview: String(r['content_preview'] ?? ''),
+    reason: optStr(r['reason']),
+    rejectionKind,
+    searchTokens: String(r['search_tokens'] ?? ''),
+    embedding,
     createdAt: Number(r['created_at']),
   }
 }
@@ -473,8 +518,12 @@ export function mergeProjectInTx(
   const turnsMoved = Number(db.prepare('UPDATE turn_queue SET project_id = ? WHERE project_id = ?').run(toId, fromId).changes)
   db.prepare('UPDATE memory_revisions SET project_id = ? WHERE project_id = ?').run(toId, fromId)
   db.prepare(
-    `INSERT OR IGNORE INTO memory_tombstones (project_id, category, content_hash, content_preview, reason, created_at)
-     SELECT ?, category, content_hash, content_preview, reason, created_at
+    `INSERT OR IGNORE INTO memory_tombstones (
+       project_id, category, content_hash, content_preview, reason,
+       rejection_kind, search_tokens, embedding, created_at
+     )
+     SELECT ?, category, content_hash, content_preview, reason,
+            rejection_kind, search_tokens, embedding, created_at
      FROM memory_tombstones WHERE project_id = ?`,
   ).run(toId, fromId)
   db.prepare('DELETE FROM memory_tombstones WHERE project_id = ?').run(fromId)

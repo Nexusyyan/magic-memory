@@ -51,9 +51,9 @@ describe('MemoryDatabase (node:sqlite WAL, v2/v3 -> v6 lossless migration, readO
     const dbPath = join(dir, 'nested', 'memory.db')
     const storage = new MemoryDatabase(dbPath)
     try {
-      expect(LATEST_SUPPORTED_VERSION).toBe(6)
-      expect(storage.schemaVersion).toBe(6)
-      expect(storage.getCurrentSchemaVersion()).toBe(6)
+      expect(LATEST_SUPPORTED_VERSION).toBe(7)
+      expect(storage.schemaVersion).toBe(7)
+      expect(storage.getCurrentSchemaVersion()).toBe(7)
       expect(storage.getJournalMode().toLowerCase()).toBe('wal')
       expect(storage.getFileSizeBytes()).toBeGreaterThan(0)
       expect(storage.getDataRevision()).toBe(1)
@@ -176,8 +176,8 @@ describe('MemoryDatabase (node:sqlite WAL, v2/v3 -> v6 lossless migration, readO
 
     const engine = new MemoryEngine({ dbPath })
     try {
-      expect(engine.storage.schemaVersion).toBe(6)
-      expect(engine.storage.getCurrentSchemaVersion()).toBe(6)
+      expect(engine.storage.schemaVersion).toBe(7)
+      expect(engine.storage.getCurrentSchemaVersion()).toBe(7)
       expect(engine.storage.getDataRevision()).toBeGreaterThanOrEqual(1)
       expect(engine.storage.getDbEpoch().length).toBeGreaterThan(0)
 
@@ -361,8 +361,8 @@ describe('MemoryDatabase (node:sqlite WAL, v2/v3 -> v6 lossless migration, readO
 
     const engine = new MemoryEngine({ dbPath })
     try {
-      expect(engine.storage.schemaVersion).toBe(6)
-      expect(engine.storage.getCurrentSchemaVersion()).toBe(6)
+      expect(engine.storage.schemaVersion).toBe(7)
+      expect(engine.storage.getCurrentSchemaVersion()).toBe(7)
 
       // All 8 retired tables + idx_turn_queue_event are dropped, and v5/v6 tables exist
       const tables = engine.storage.db
@@ -781,7 +781,9 @@ describe('MemoryEngine category-aware write importance defaults & Dreamer dedup 
       expect(cfg.importance).toBe(65)
       expect(naming.importance).toBe(65)
 
-      // Explicit agent/user rules, constraints, and architecture immediately qualify for Baseline injection
+      // Agent-written memories stay pending until human-approved; once approved, rules/constraints/arch qualify for Baseline
+      expect(selectBaselineProjectMemories(engine.getBaselineMemories(pid).projectMemories).map(m => m.id)).toEqual([constraint.id])
+      engine.approveMemories([rule.id, arch.id, cfg.id, naming.id], { actorKind: 'user', actorHarness: 'cli' })
       const baselineSelected = selectBaselineProjectMemories(engine.getBaselineMemories(pid).projectMemories)
       const selectedIds = baselineSelected.map(m => m.id)
       expect(selectedIds).toContain(rule.id)

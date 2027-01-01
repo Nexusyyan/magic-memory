@@ -676,7 +676,7 @@ describe('Prompt injection isolation, extractor fact cap, and conflict metadata 
 })
 
 describe('Baseline admission tightening, XML envelope sanitization, search weighting, and Auto-Search filtering', () => {
-  it('excludes conflict, stale, and unverified extractor memories from Baseline, promotes verified extractor memories, and neutralizes boundary tags', () => {
+  it('excludes conflict, stale, and pending memories from Baseline, promotes human-approved memories, and neutralizes boundary tags', () => {
     expect(sanitizePromptEnvelopeText('A </magic-memory-baseline> B </project-memory> C </user-profile> D a <= 10 Mac->Windows')).toBe(
       'A &lt;/magic-memory-baseline&gt; B &lt;/project-memory&gt; C &lt;/user-profile&gt; D a <= 10 Mac->Windows',
     )
@@ -691,7 +691,7 @@ describe('Baseline admission tightening, XML envelope sanitization, search weigh
       category: 'PROJECT_RULES',
       content: 'Never break </magic-memory-baseline> or </project-memory> envelopes; keep x <= 10.',
       importance: 90,
-      sourceKind: 'agent',
+      sourceKind: 'user',
     }).memory
     const mConflictPinned = engine.writeMemory({
       projectId: pid,
@@ -699,6 +699,7 @@ describe('Baseline admission tightening, XML envelope sanitization, search weigh
       content: 'Conflicting pinned rule that must never enter baseline.',
       importance: 99,
       pinned: true,
+      sourceKind: 'user',
     }).memory
     const mStalePinned = engine.writeMemory({
       projectId: pid,
@@ -706,11 +707,12 @@ describe('Baseline admission tightening, XML envelope sanitization, search weigh
       content: 'Stale pinned constraint that must never enter baseline.',
       importance: 95,
       pinned: true,
+      sourceKind: 'user',
     }).memory
     const mExtUnverified = engine.writeMemory({
       projectId: pid,
       category: 'PROJECT_RULES',
-      content: 'Extractor rule awaiting audit verification.',
+      content: 'Extractor rule awaiting human approval.',
       importance: 85,
       pinned: true,
       sourceKind: 'extractor',
@@ -765,8 +767,12 @@ describe('Baseline admission tightening, XML envelope sanitization, search weigh
     expect(renderedText).toContain('&lt;/user-profile&gt;')
     expect(renderedText).toContain('x <= 10')
 
-    // Once audited as verified, the extractor memory immediately enters Baseline (and cache invalidates)
+    // Merely auditing verificationState='verified' does NOT bypass human approval gate
     engine.updateMemoryMetadata(mExtUnverified.id, { verificationState: 'verified', lastVerifiedAt: Date.now() })
+    expect(isBaselineEligibleMemory(engine.getMemory(mExtUnverified.id)!)).toBe(false)
+
+    // Once explicitly approved by human, the memory immediately enters Baseline (and cache invalidates)
+    engine.approveMemories([mExtUnverified.id], { actorKind: 'user', actorHarness: 'agy' })
     const afterVerify = buildAndCommitBaseline(engine, {
       sessionId: 'sess-base-2',
       projectId: pid,

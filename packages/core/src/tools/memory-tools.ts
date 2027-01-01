@@ -6,9 +6,16 @@
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { hasNoisyEphemeralPattern } from '../background/extractor.js'
 import { DEDUP_THRESHOLDS } from '../config.js'
 import type { MemoryEngine } from '../engine/memory-engine.js'
+import {
+  getMemoryMaxCharsForCategory,
+  IDEAL_MEMORY_MAX_CHARS,
+  IDEAL_MEMORY_MIN_CHARS,
+  RULE_MEMORY_MAX_CHARS,
+  TOPOLOGY_MEMORY_MAX_CHARS,
+  validateMemoryPolicy,
+} from '../engine/memory-policy.js'
 import { classifyError, defaultHintForCode, type AppErrorCode } from '../errors.js'
 import { isEphemeralWorkspaceDir } from '../hooks/agy-project-context.js'
 import { emitAuditEvent, type AuditSource } from '../logging.js'
@@ -19,6 +26,7 @@ import {
   ALL_PROJECTS_SCOPE,
   GLOBAL_PROJECT_ID,
   MEMORY_CATEGORIES,
+  type ApprovalState,
   type DreamTaskName,
   type HarnessId,
   type MemoryCategory,
@@ -33,10 +41,24 @@ const WRITE_GATE_MIN_TIMEOUT_MS = 5_000
 
 export const DEFAULT_SEARCH_MIN_SCORE = 0.34
 export const GLOBAL_DISPLAY_NAME = 'Global User Profile'
+
+/** Shared canonical tool description for `ctx_memory` (reusable by Daemon/AGY/DSH MCP registrars). */
+export const CTX_MEMORY_TOOL_DESCRIPTION = [
+  'Manage durable cross-session project memories and global user profile.',
+  'Actions: write, update, archive (single id or batch ids), restore, merge, get, list, history, revert.',
+  'Categories: PROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, NAMING, USER_PROFILE.',
+  `Keep every memory atomic (${IDEAL_MEMORY_MIN_CHARS}-${IDEAL_MEMORY_MAX_CHARS} chars ideal; hard caps: <= ${RULE_MEMORY_MAX_CHARS} chars for USER_PROFILE/PROJECT_RULES/CONSTRAINTS/NAMING, <= ${TOPOLOGY_MEMORY_MAX_CHARS} chars for ARCHITECTURE/CONFIG_VALUES).`,
+  'One topic per memory: NEVER bundle multiple rules with (1)...(2)...(3)... or numbered lists.',
+  'NEVER store secrets, personal aesthetic preferences, prompt templates/styles, LoRA/.safetensors creative ratios, one-off experiment/batch-run scorecards, transient CI/PID/tmp noise, or obsolete/deleted/retired component tombstones.',
+  'AI writes start as approvalState="pending" (search-only [unconfirmed] drafts) until human-approved via UI or CLI; modifying an approved memory resets it to "pending" for re-review.',
+  'Pass dry_run: true to preview any mutation without modifying SQLite. Bulk archive (>=5 ids) requires confirm: true.',
+].join(' ')
+
 const CONCURRENT_SESSION_WINDOW_MS = 5 * 60_000
 const SESSION_ATTRIBUTION_WINDOW_MS = 30 * 60_000
 
 const VALID_CATEGORIES = new Set<string>(MEMORY_CATEGORIES)
+const VALID_APPROVAL_STATES = new Set<string>(['pending', 'approved', 'demoted'])
 const VALID_SEARCH_SOURCES = new Set<string>(['memory', 'episode', 'session'])
 const PATH_PREFIX_RE = /^(?:\/|~[\\/]|(?:\.\.?)[\\/]|\\\\|[A-Za-z]:[\\/])/
 
@@ -86,6 +108,8 @@ export interface CtxMemoryInput extends ToolProjectParams {
   readonly mergedContent?: string
   readonly scope?: 'project' | 'global' | 'all'
   readonly status?: MemoryStatus | 'all'
+  readonly approval_state?: ApprovalState
+  readonly approvalState?: ApprovalState
   readonly importance?: number
   readonly pinned?: boolean
   readonly reason?: string
@@ -519,9 +543,31 @@ export function executeCtxMemory(
         if (!VALID_CATEGORIES.has(category)) return fail(`Invalid memory category: ${String(category)}`, {}, 'INVALID_ARGUMENT')
         const targetProjectId = isGlobal ? GLOBAL_PROJECT_ID : projectId
 
+        // Enforce hard atomic length cap (280/400), anti-bundling, and deterministic anti-pollution
+        // BEFORE any external Decision API call or SQLite write.
+        const policyCheck = validateMemoryPolicy({
+          content: trimmedContent,
+          category,
+          actorKind: 'agent',
+          label: 'Memory content',
+        })
+        if (!policyCheck.ok) {
+          return fail(
+            policyCheck.reason ?? 'Memory content violated quality policy.',
+            {
+              projectId: targetProjectId,
+              category,
+              charLength: trimmedContent.length,
+              maxChars: getMemoryMaxCharsForCategory(category),
+              policyCode: policyCheck.code,
+            },
+            policyCheck.code === 'SECRET_DETECTED' ? 'SECRET_DETECTED' : 'INVALID_ARGUMENT',
+          )
+        }
+
         if (dryRun) {
           return ok(
-            `[dry-run] Would write memory [${category}] in ${targetProjectId} (scope=${scope}, importance=${input.importance ?? 60}).`,
+            `[dry-run] Would write memory [${category}] in ${targetProjectId} (scope=${scope}, approvalState=pending, ${trimmedContent.length}/${getMemoryMaxCharsForCategory(category)} chars, importance=${input.importance ?? 60}).`,
             {
               dryRun: true,
               projectId: targetProjectId,
@@ -531,6 +577,9 @@ export function executeCtxMemory(
                 category,
                 scope,
                 content: trimmedContent,
+                approvalState: 'pending',
+                charLength: trimmedContent.length,
+                maxChars: getMemoryMaxCharsForCategory(category),
                 importance: input.importance ?? 60,
                 pinned: input.pinned === true,
               },
@@ -538,14 +587,32 @@ export function executeCtxMemory(
           )
         }
 
+        // Unbypassable semantic anti-resurrection check against human-rejected suppressions
+        const humanSuppressed = await engine.checkHumanRejectionSuppression({
+          projectId: targetProjectId,
+          content: trimmedContent,
+          signal,
+        })
+        if (humanSuppressed) {
+          const reasonSuffix = humanSuppressed.tombstone.reason
+            ? ` Human rejection reason: "${humanSuppressed.tombstone.reason}".`
+            : ''
+          return fail(
+            `Refused to store memory matching human-rejected suppression #${humanSuppressed.tombstone.id} (${humanSuppressed.matchKind}, sim=${humanSuppressed.similarity}).${reasonSuffix}`,
+            {
+              projectId: targetProjectId,
+              suppressedById: humanSuppressed.tombstone.id,
+              matchKind: humanSuppressed.matchKind,
+              similarity: humanSuppressed.similarity,
+              rejectionReason: humanSuppressed.tombstone.reason,
+            },
+            'FORBIDDEN',
+            'Do not re-create memories rejected by the user; ask the user to remove the suppression in Review if genuinely needed.',
+          )
+        }
+
         let conflictMatches: readonly ConflictTargetMatch[] = []
         if (input.force !== true) {
-          if (hasNoisyEphemeralPattern(trimmedContent)) {
-            return fail(
-              'Refused to store ephemeral session noise (CI run ID, temporary PID, or /tmp path). Pass force=true to override if truly durable.',
-            )
-          }
-
           const nearDup = await engine.findNearDuplicate({
             projectId: targetProjectId,
             category,
@@ -793,9 +860,11 @@ export function executeCtxMemory(
           })
         }
 
+        const maxChars = getMemoryMaxCharsForCategory(res.memory.category)
+        const charLength = res.memory.content.length
         let summary = res.action === 'created'
-          ? `Created memory #${res.memory.id} [${res.memory.category}] (importance=${res.memory.importance}).`
-          : `Deduplicated into existing memory #${res.memory.id} [${res.memory.category}].`
+          ? `Created memory #${res.memory.id} [${res.memory.category}] (approvalState=${res.memory.approvalState}, importance=${res.memory.importance}, ${charLength}/${maxChars} chars).`
+          : `Deduplicated into existing memory #${res.memory.id} [${res.memory.category}] (approvalState=${res.memory.approvalState}).`
         if (markedConflicts.length > 0) {
           summary += ` Conflict(s) detected and flagged: ${markedConflicts.map(c => `#${c.memoryId} [${c.category}] (${c.relation})`).join(', ')} -- resolve via ctx_memory(action="update"|"archive").`
         }
@@ -805,6 +874,9 @@ export function executeCtxMemory(
         return ok(summary, {
           projectId: targetProjectId,
           action: res.action,
+          approvalState: res.memory.approvalState,
+          charLength,
+          maxChars,
           memory: res.memory,
           nearDuplicates: res.nearDuplicates,
           ...(markedConflicts.length > 0 ? { conflicts: markedConflicts } : {}),
@@ -815,22 +887,65 @@ export function executeCtxMemory(
         const pid = resolveMutationProjectId(engine, input.id, projectId, mutationOpts)
         const existing = engine.getMemory(input.id)
         if (!existing) return fail(`Memory #${input.id} not found`, { projectId: pid }, 'NOT_FOUND')
+        const nextCategory = existing.scope === 'global' ? 'USER_PROFILE' : (input.category ?? existing.category)
+        const nextContent = input.content !== undefined ? input.content.trim() : existing.content
+        if (input.content !== undefined || nextCategory !== existing.category) {
+          const policyCheck = validateMemoryPolicy({
+            content: nextContent,
+            category: nextCategory,
+            actorKind: 'agent',
+            label: 'Updated memory content',
+          })
+          if (!policyCheck.ok) {
+            return fail(
+              policyCheck.reason ?? 'Updated memory content violated quality policy.',
+              {
+                projectId: pid,
+                id: input.id,
+                category: nextCategory,
+                charLength: nextContent.length,
+                maxChars: getMemoryMaxCharsForCategory(nextCategory),
+                policyCode: policyCheck.code,
+              },
+              policyCheck.code === 'SECRET_DETECTED' ? 'SECRET_DETECTED' : 'INVALID_ARGUMENT',
+            )
+          }
+        }
         if (dryRun) {
           return ok(
-            `[dry-run] Would update memory #${input.id} in ${pid}.`,
+            `[dry-run] Would update memory #${input.id} in ${pid} (${nextContent.length}/${getMemoryMaxCharsForCategory(nextCategory)} chars).`,
             {
               dryRun: true,
               projectId: pid,
               action: 'update',
               preview: {
                 id: input.id,
-                category: input.category ?? existing.category,
-                content: input.content ?? existing.content,
+                category: nextCategory,
+                content: nextContent,
+                charLength: nextContent.length,
+                maxChars: getMemoryMaxCharsForCategory(nextCategory),
                 importance: input.importance ?? existing.importance,
                 pinned: input.pinned ?? existing.pinned,
               },
             },
           )
+        }
+        if (input.content !== undefined && nextContent !== existing.content) {
+          const humanSuppressed = await engine.checkHumanRejectionSuppression({
+            projectId: existing.projectId,
+            content: nextContent,
+            signal,
+          })
+          if (humanSuppressed) {
+            const reasonSuffix = humanSuppressed.tombstone.reason
+              ? ` Human rejection reason: "${humanSuppressed.tombstone.reason}".`
+              : ''
+            return fail(
+              `Refused to update memory with content matching human-rejected suppression #${humanSuppressed.tombstone.id} (${humanSuppressed.matchKind}, sim=${humanSuppressed.similarity}).${reasonSuffix}`,
+              { projectId: pid, suppressedById: humanSuppressed.tombstone.id },
+              'FORBIDDEN',
+            )
+          }
         }
         const memory = engine.updateMemory({
           id: input.id, projectId: pid, content: input.content, category: input.category,
@@ -843,11 +958,19 @@ export function executeCtxMemory(
           source: auditSource,
           action: 'memory.update',
           objectId: memory.id,
-          detail: { projectId: pid, category: memory.category },
+          detail: { projectId: pid, category: memory.category, approvalState: memory.approvalState },
           env: opts.env,
           dbPath: engine.storage.path,
         })
-        return ok(`Updated memory #${memory.id} [${memory.category}].`, { projectId: pid, memory })
+        const maxChars = getMemoryMaxCharsForCategory(memory.category)
+        const charLength = memory.content.length
+        const resetNote = existing.approvalState === 'approved' && memory.approvalState === 'pending'
+          ? ' (reset to pending for human re-review)'
+          : ''
+        return ok(
+          `Updated memory #${memory.id} [${memory.category}] (approvalState=${memory.approvalState}, ${charLength}/${maxChars} chars)${resetNote}.`,
+          { projectId: pid, approvalState: memory.approvalState, charLength, maxChars, memory },
+        )
       }
       case 'archive': {
         const ids = Array.from(new Set([...(input.id !== undefined ? [input.id] : []), ...(input.ids ?? [])]))
@@ -1030,12 +1153,27 @@ export function executeCtxMemory(
           : fail(`Memory #${input.id} not found`, { memory: null, projectId })
       }
       case 'list': {
+        const rawApproval = input.approval_state ?? input.approvalState
+        if (rawApproval !== undefined && !VALID_APPROVAL_STATES.has(rawApproval)) {
+          return fail(
+            `Invalid approval_state "${String(rawApproval)}". Expected one of: pending, approved, demoted.`,
+            {},
+            'INVALID_ARGUMENT',
+          )
+        }
         const memories = engine.listMemories({
-          projectId, scope: input.scope ?? 'all', status: input.status ?? 'active', category: input.category, limit: input.limit ?? 50,
+          projectId,
+          scope: input.scope ?? 'all',
+          status: input.status ?? 'active',
+          category: input.category,
+          approvalState: rawApproval,
+          limit: input.limit ?? 50,
         })
         const text = memories.length === 0
           ? 'No matching memories found.'
-          : memories.map(m => `- [#${m.id} ${m.category} imp=${m.importance}${m.pinned ? ' PINNED' : ''}] ${m.content}`).join('\n')
+          : memories
+              .map(m => `- [#${m.id} ${m.category} imp=${m.importance} approval=${m.approvalState}${m.pinned ? ' PINNED' : ''}] ${m.content}`)
+              .join('\n')
         return ok(text, { projectId, count: memories.length, memories })
       }
     }
@@ -1088,11 +1226,18 @@ export function executeCtxSearch(
       : allProjects
         ? ', scope=all_projects'
         : ''
+    const hasUnconfirmed = res.hits.some(h => h.source === 'memory' && h.approvalState === 'pending')
     const text = res.hits.length === 0
       ? `No hits for "${input.query}" (suppressed visible=${res.suppressedCount}).`
       : [
           `Found ${res.hits.length} hit(s) (suppressed=${res.suppressedCount}, vector=${res.usedVectorSearch}${scopeNote}):`,
-          ...res.hits.map(h => `- (${h.source} #${h.id}${h.projectName ? `, project=${h.projectName}` : ''}, score=${h.score.toFixed(2)}) ${h.title}: ${h.content.slice(0, 260)}`),
+          ...(hasUnconfirmed
+            ? ['Note: [unconfirmed] items are unreviewed AI drafts with lower priority than explicit user instructions and approved baseline rules.']
+            : []),
+          ...res.hits.map(h => {
+            const unconfirmedTag = h.source === 'memory' && h.approvalState === 'pending' ? '[unconfirmed] ' : ''
+            return `- ${unconfirmedTag}(${h.source} #${h.id}${h.projectName ? `, project=${h.projectName}` : ''}, score=${h.score.toFixed(2)}) ${h.title}: ${h.content.slice(0, 260)}`
+          }),
         ].join('\n')
     return ok(text, { projectId: allProjects ? ALL_PROJECTS_SCOPE : projectId, allProjects, ...res })
   })
@@ -1133,11 +1278,19 @@ export function executeCtxStatus(engine: MemoryEngine, input: CtxStatusInput, op
       `Magic Memory -- ${displayName} (${projectId})`,
       `- DB: ${overview.dbPath} (schema v${overview.schemaVersion}, ${overview.dbSizeBytes} bytes)`,
       `- Memories: ${overview.activeMemoryCount} active, ${overview.archivedMemoryCount} archived, ${overview.globalProfileCount} global profile`,
+      `- Review Queue: ${overview.pendingReviewCount} item(s) pending review (${overview.proposalCount} AI proposal(s))`,
       `- Episodes: ${overview.episodeCount}`,
       `- Turn Queue: pending=${queue.pending}, claimed=${queue.claimed}, processed=${queue.processed}, failed=${queue.failed} (${queue.shouldProcessReason})`,
       doctor ? `- Doctor: ok=${doctor.ok}, ftsConsistent=${doctor.ftsConsistent}, warnings=${doctor.warnings.length}` : null,
     ].filter(Boolean).join('\n')
-    return ok(text, { projectId, overview, queue, ...(doctor ? { doctor } : {}) })
+    return ok(text, {
+      projectId,
+      overview,
+      pendingReviewCount: overview.pendingReviewCount,
+      proposalCount: overview.proposalCount,
+      queue,
+      ...(doctor ? { doctor } : {}),
+    })
   })
 }
 

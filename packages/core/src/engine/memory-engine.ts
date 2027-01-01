@@ -168,6 +168,7 @@ export class MemoryEngine {
   listProjects(...args: Parameters<MemoryStore['listProjects']>) { return this.store.listProjects(...args) }
   mergeProject(...args: Parameters<MemoryStore['mergeProject']>) { return this.store.mergeProject(...args) }
   writeMemory(...args: Parameters<MemoryStore['writeMemory']>) { return this.store.writeMemory(...args) }
+  checkHumanRejectionSuppression(...args: Parameters<MemoryStore['checkHumanRejectionSuppression']>) { return this.store.checkHumanRejectionSuppression(...args) }
   findNearDuplicate(...args: Parameters<MemoryStore['findNearDuplicate']>) { return this.store.findNearDuplicate(...args) }
   getMemory(...args: Parameters<MemoryStore['getMemory']>) { return this.store.getMemory(...args) }
   listMemories(...args: Parameters<MemoryStore['listMemories']>) { return this.store.listMemories(...args) }
@@ -185,6 +186,16 @@ export class MemoryEngine {
   resolveConflict(...args: Parameters<MemoryStore['resolveConflict']>) { return this.store.resolveConflict(...args) }
   supersedeMemory(...args: Parameters<MemoryStore['supersedeMemory']>) { return this.store.supersedeMemory(...args) }
   updateMemoryMetadata(...args: Parameters<MemoryStore['updateMemoryMetadata']>) { return this.store.updateMemoryMetadata(...args) }
+  approveMemories(...args: Parameters<MemoryStore['approveMemories']>) { return this.store.approveMemories(...args) }
+  demoteMemories(...args: Parameters<MemoryStore['demoteMemories']>) { return this.store.demoteMemories(...args) }
+  rejectMemories(...args: Parameters<MemoryStore['rejectMemories']>) { return this.store.rejectMemories(...args) }
+  proposeMemoryChange(...args: Parameters<MemoryStore['proposeMemoryChange']>) { return this.store.proposeMemoryChange(...args) }
+  acceptMemoryProposal(...args: Parameters<MemoryStore['acceptMemoryProposal']>) { return this.store.acceptMemoryProposal(...args) }
+  dismissMemoryProposal(...args: Parameters<MemoryStore['dismissMemoryProposal']>) { return this.store.dismissMemoryProposal(...args) }
+  listReviewQueue(...args: Parameters<MemoryStore['listReviewQueue']>) { return this.store.listReviewQueue(...args) }
+  previewBaseline(...args: Parameters<MemoryStore['previewBaseline']>) { return this.store.previewBaseline(...args) }
+  listRejectionSuppressions(...args: Parameters<MemoryStore['listRejectionSuppressions']>) { return this.store.listRejectionSuppressions(...args) }
+  removeRejectionSuppression(...args: Parameters<MemoryStore['removeRejectionSuppression']>) { return this.store.removeRejectionSuppression(...args) }
   recordEpisode(...args: Parameters<MemoryStore['recordEpisode']>) { return this.store.recordEpisode(...args) }
   listEpisodes(...args: Parameters<MemoryStore['listEpisodes']>) { return this.store.listEpisodes(...args) }
   ageEpisodes(...args: Parameters<MemoryStore['ageEpisodes']>) { return this.store.ageEpisodes(...args) }
