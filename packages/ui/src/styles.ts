@@ -372,6 +372,7 @@ export const MAGIC_MEMORY_CSS = `
 .dmm-select {
   appearance: none;
   -webkit-appearance: none;
+  display: block;
   color-scheme: inherit;
   height: 34px;
   min-width: 148px;
@@ -385,6 +386,11 @@ export const MAGIC_MEMORY_CSS = `
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.dmm-select option,
+.dmm-select optgroup {
+  background-color: var(--dmm-surface-raised);
+  color: var(--dmm-fg);
 }
 .dmm-field .dmm-select { width: 100%; }
 .dmm-select:hover, .dmm-input:hover, .dmm-textarea:hover { border-color: var(--dmm-border-2); }
@@ -401,7 +407,7 @@ export const MAGIC_MEMORY_CSS = `
   min-width: 0;
   max-width: none;
   height: 24px;
-  padding: 0 22px 0 0;
+  padding: 0 24px 0 0;
   border: none;
   border-radius: 4px;
   background-color: transparent;
@@ -412,63 +418,6 @@ export const MAGIC_MEMORY_CSS = `
 }
 .dmm-select.dmm-select-workspace:hover { border-color: transparent; }
 .dmm-select.dmm-select-workspace:focus-visible { border-color: transparent; box-shadow: none; }
-
-@supports (appearance: base-select) {
-  .dmm-select,
-  .dmm-select::picker(select) {
-    appearance: base-select;
-  }
-  .dmm-select {
-    display: inline-flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding-right: 10px;
-    background-image: none;
-  }
-  .dmm-select.dmm-select-workspace {
-    padding-right: 2px;
-  }
-  .dmm-select::picker-icon {
-    color: var(--dmm-fg-muted); font-size: 10px; margin-inline-start: auto; flex-shrink: 0;
-    transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1);
-  }
-  .dmm-select:open::picker-icon { transform: rotate(180deg); }
-  .dmm-select::picker(select) {
-    color-scheme: inherit;
-    background: var(--dmm-surface-raised); color: var(--dmm-fg);
-    border: 1px solid var(--dmm-border); border-radius: 10px;
-    box-shadow: var(--dmm-popover-shadow); padding: 4px; margin-block: 4px;
-    min-width: max(anchor-size(width), 200px); max-width: min(320px, 90vw); max-height: min(320px, 60vh);
-    overflow-y: auto; scrollbar-width: thin;
-    opacity: 0; transform: translateY(-4px) scale(0.98);
-    transition:
-      display 140ms ease,
-      overlay 140ms ease,
-      opacity 140ms cubic-bezier(0.16, 1, 0.3, 1),
-      transform 140ms cubic-bezier(0.16, 1, 0.3, 1);
-    transition-behavior: allow-discrete;
-  }
-  .dmm-select:open::picker(select) { opacity: 1; transform: translateY(0) scale(1); }
-  .dmm-select option {
-    display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 6px;
-    font-size: 12.5px; line-height: 1.35; background: transparent; color: var(--dmm-fg);
-    cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    transition: background 100ms ease, color 100ms ease;
-  }
-  .dmm-select option:hover, .dmm-select option:focus-visible { background: var(--dmm-surface-hover); outline: none; }
-  .dmm-select option:checked { background: var(--dmm-primary-soft); color: var(--dmm-primary); font-weight: 600; }
-  .dmm-select option::checkmark { order: 1; margin-inline-start: auto; color: var(--dmm-primary); font-size: 11px; }
-  .dmm-select optgroup { background: transparent; color: var(--dmm-fg-muted); font-size: 11px; font-weight: 600; padding: 4px 0 2px; }
-  .dmm-select optgroup legend { padding: 4px 10px 2px; color: var(--dmm-fg-muted); font-size: 11px; font-weight: 600; letter-spacing: 0.02em; }
-  .dmm-select::picker(select)::-webkit-scrollbar { width: 6px; }
-  .dmm-select::picker(select)::-webkit-scrollbar-track { background: transparent; }
-  .dmm-select::picker(select)::-webkit-scrollbar-thumb { background: var(--dmm-scrollbar-bg); border-radius: 999px; }
-  .dmm-select::picker(select)::-webkit-scrollbar-thumb:hover { background: var(--dmm-scrollbar-hover); }
-}
-@starting-style {
-  .dmm-select:open::picker(select) { opacity: 0; transform: translateY(-4px) scale(0.98); }
-}
 
 .dmm-range { width: 100%; accent-color: var(--dmm-primary); cursor: pointer; }
 .dmm-checkbox {
@@ -1498,22 +1447,17 @@ progress.dmm-budget-meter::-moz-progress-bar {
     height: 30px;
     min-width: 132px;
     max-width: 184px;
-    padding: 4px 26px 4px 10px;
+    padding: 4px 28px 4px 10px;
     border: 1px solid var(--dmm-border);
     border-radius: 8px;
     background-color: var(--dmm-surface);
-    background-position: right 8px center;
+    background-position: right 9px center;
     font-size: 12.5px;
     font-weight: 500;
   }
   .dmm-select.dmm-select-workspace:focus-visible {
     border-color: var(--dmm-primary);
     box-shadow: 0 0 0 2.5px var(--dmm-focus);
-  }
-  @supports (appearance: base-select) {
-    .dmm-select.dmm-select-workspace {
-      padding-right: 10px;
-    }
   }
   .dmm-rail-footer {
     order: 3;
@@ -1611,7 +1555,7 @@ progress.dmm-budget-meter::-moz-progress-bar {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .dmm-root *, .dmm-spin, .dmm-select::picker(select), .dmm-select::picker-icon { transition: none !important; animation: none !important; }
+  .dmm-root *, .dmm-spin { transition: none !important; animation: none !important; }
 }
 `
 

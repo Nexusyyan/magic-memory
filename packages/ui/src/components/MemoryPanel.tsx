@@ -105,7 +105,7 @@ const TABS: readonly {
     titleKey: 'nav.settings',
     subtitleKey: 'settings.subtitle',
     icon: <SettingsIcon size={13} />,
-    railIcon: <SettingsIcon size={14} />,
+    railIcon: <SettingsIcon size={14} className="dmm-tab-rail-icon" />,
   },
 ]
 
@@ -258,7 +258,7 @@ export function MemoryPanel({
   }, [api, selectedProjectId, sessionId, refreshToken])
 
   const handleError = useCallback((msg: string) => setError(msg), [])
-  const handleNotice = useCallback((msg: string) => { setNotice(msg); setError(null) }, [])
+  const handleNotice = useCallback((msg: string) => { setNotice(msg || null); setError(null) }, [])
 
   const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
     let nextIdx: number | null = null
