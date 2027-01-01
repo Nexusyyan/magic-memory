@@ -196,6 +196,7 @@ export function ReviewTab({
       }
       setEditingId(null)
       setRejectingId(null)
+      setUndoState(null)
       setSelectedIds(prev => prev.filter(id => !ids.includes(id)))
       onNotice(t('review.approvedNotice', { count: ids.length }))
     })
@@ -209,11 +210,12 @@ export function ReviewTab({
       setRejectingId(null)
       setSelectedIds(prev => prev.filter(id => !ids.includes(id)))
       const msg = t('review.demotedNotice', { count: ids.length })
-      onNotice(msg)
       if (trackUndoFrom && trackUndoFrom.approvalState === 'approved') {
+        onNotice('')
         setUndoState({ kind: 'demote', id: trackUndoFrom.id, projectId: trackUndoFrom.projectId, summary: msg })
       } else {
         setUndoState(null)
+        onNotice(msg)
       }
     })
   }, [api, sessionId, runAction, onNotice, t])
@@ -228,11 +230,12 @@ export function ReviewTab({
       setEditingId(null)
       setSelectedIds(prev => prev.filter(id => !ids.includes(id)))
       const msg = t('review.rejectedNotice', { count: ids.length })
-      onNotice(msg)
       if (ids.length === 1 && singleMem) {
+        onNotice('')
         setUndoState({ kind: 'reject', id: singleMem.id, projectId: singleMem.projectId, summary: msg })
       } else {
         setUndoState(null)
+        onNotice(msg)
       }
     })
   }, [api, sessionId, runAction, onNotice, t])

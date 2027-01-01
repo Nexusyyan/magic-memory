@@ -224,7 +224,7 @@ Used exclusively on compact monospace provenance badges (`.dmm-harness-badge`), 
 ## Motion & Micro-interaction
 
 - **Targeted Transitions Only**: Explicit properties (`border-color`, `box-shadow`, `background`, `background-color`, `color`, `opacity`, `transform`) at `100ms - 160ms ease` (never `transition: all`).
-- **Branded `<select>` Controls**: Base styling applies `appearance: none` with an inline SVG chevron (`--dmm-select-chevron`), refined surface fill, and focus ring so no browser falls back to raw OS dropdown chrome; browsers matching `@supports (appearance: base-select)` progressively enhance to animated top-layer pickers with rotating `::picker-icon` (`140ms cubic-bezier(0.16, 1, 0.3, 1)`).
+- **Branded `<select>` Controls**: Styled cross-browser via `appearance: none` with a crisp inline SVG stroke chevron (`--dmm-select-chevron`), refined surface fill, `color-scheme: inherit` option menus, single-line `text-overflow: ellipsis` with reserved right padding before the chevron, and smooth focus ring so long project names never clip or collide with the dropdown icon.
 - **Accessible Active Indicators**: Desktop vertical rail tabs pair soft accent fill with a `3px` left border bar (`::before`), and horizontal compact tabs pair bold label with a `2px` bottom indicator so active state never relies on color alone (WCAG 1.4.1).
 - **Hover-Reveal Card Actions**: `.dmm-card-actions` rests at `opacity: 0.78` and brightens to `1.0` on `:hover` or `:focus-within`.
 - **Reduced Motion**: `@media (prefers-reduced-motion: reduce)` disables all transitions and spinner animations cleanly.

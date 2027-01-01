@@ -138,7 +138,7 @@ describe('@magic-memory/ui - 5th Review Tab, Human Approval Gate & Baseline Surf
       })
       expect(engine.getMemory(pending2.id)?.approvalState).toBe('demoted')
 
-      // Reject pending3 with a custom reason
+      // Reject pending3 with a custom reason -> renders single undo bar without duplicate top info banner
       fireEvent.click(screen.getByTestId(`review-reject-${pending3.id}`))
       const reasonInput = screen.getByLabelText('Rejection reason (optional)') as HTMLInputElement
       fireEvent.change(reasonInput, { target: { value: 'Stylistic preference only' } })
@@ -147,6 +147,7 @@ describe('@magic-memory/ui - 5th Review Tab, Human Approval Gate & Baseline Surf
         expect(screen.queryByTestId(`review-card-${pending3.id}`)).toBeNull()
         expect(screen.getByTestId('review-undo-bar')).toBeTruthy()
       })
+      expect(document.querySelector('.dmm-banner-info')).toBeNull()
       expect(engine.getMemory(pending3.id)?.status).toBe('archived')
 
       // Undo restores pending3 back to Inbox
@@ -575,12 +576,17 @@ describe('@magic-memory/ui - 5th Review Tab, Human Approval Gate & Baseline Surf
       expect(screen.getByTestId('review-health-policy').textContent).toContain('280 / 400')
       expect(screen.getByTestId('review-health-suppressions').textContent).toContain('0')
 
-      // Quick Demote from right rail moves projectRule out of baseline immediately and exposes Undo
+      // All 5 rail tabs carry .dmm-tab-rail-icon on their icon so narrow < 960px hides all 5 icons consistently
+      const railNav = screen.getByRole('tablist')
+      expect(railNav.querySelectorAll('svg.dmm-tab-rail-icon')).toHaveLength(5)
+
+      // Quick Demote from right rail moves projectRule out of baseline immediately and exposes Undo without duplicate banner
       fireEvent.click(screen.getByTestId(`review-rail-demote-${projectRule.id}`))
       await waitFor(() => {
         expect(screen.queryByTestId(`review-rail-item-${projectRule.id}`)).toBeNull()
         expect(screen.getByTestId('review-undo-bar')).toBeTruthy()
       })
+      expect(document.querySelector('.dmm-banner-info')).toBeNull()
       fireEvent.click(screen.getByTestId('review-undo-btn'))
       await waitFor(() => expect(screen.getByTestId(`review-rail-item-${projectRule.id}`)).toBeTruthy())
 
@@ -666,7 +672,7 @@ describe('@magic-memory/ui - 5th Review Tab, Human Approval Gate & Baseline Surf
       '.dmm-governance-empty',
       '.dmm-governance-strip',
       'appearance: none;',
-      '@supports (appearance: base-select)',
+      'text-overflow: ellipsis;',
       '@media (max-width: 1119px)',
       '@media (max-width: 959px)',
       '.dmm-review-card',
