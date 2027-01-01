@@ -518,14 +518,157 @@ describe('@magic-memory/ui - 5th Review Tab, Human Approval Gate & Baseline Surf
     }
   })
 
-  it('maintains 100% EN/ZH locale parity and semantic-token-only Review CSS rules', () => {
+  it('renders Studio Slate L-Shell workbench, persistent Review split-pane rail, and All-Caught-Up governance empty state', async () => {
+    const { engine, api } = createTempEngine()
+    try {
+      const proj = engine.upsertProject('proj-studio', 'Studio Repo', '/studio')
+      const globalRule = engine.writeMemory({
+        projectId: proj.projectId,
+        scope: 'global',
+        category: 'USER_PROFILE',
+        content: 'Keep all source files pure 7-bit ASCII.',
+        importance: 92,
+        pinned: true,
+        sourceKind: 'user',
+      }).memory
+      const projectRule = engine.writeMemory({
+        projectId: proj.projectId,
+        category: 'PROJECT_RULES',
+        content: 'Always run designmd lint after updating styles.',
+        importance: 86,
+        pinned: true,
+        sourceKind: 'user',
+      }).memory
+
+      render(
+        React.createElement(MemoryPanel, {
+          api,
+          initialProjectId: proj.projectId,
+          initialTab: 'review',
+          variant: 'page',
+          theme: 'light',
+          footerActions: React.createElement('button', { type: 'button', 'data-testid': 'custom-footer-action' }, 'Sign Out'),
+        }),
+      )
+
+      // L-Shell left rail, workspace switcher, footerActions, and contextual canvas header render cleanly
+      await waitFor(() => {
+        expect(screen.getByTestId('dmm-workbench-rail')).toBeTruthy()
+        expect(screen.getByTestId('dmm-workspace-switcher')).toBeTruthy()
+        expect(screen.getByTestId('custom-footer-action')).toBeTruthy()
+        expect(screen.getByTestId('dmm-canvas-header').textContent).toContain('Review Inbox')
+        expect(screen.getByTestId('review-workbench-split')).toBeTruthy()
+        expect(screen.getByTestId('review-baseline-rail')).toBeTruthy()
+        expect(screen.getByTestId('review-rail-budget-status').textContent).toBe('Zero Truncation')
+      })
+
+      // Persistent right rail displays live budget meters and Next-Session Injection preview cards
+      expect(screen.getByTestId('review-rail-budget-global')).toBeTruthy()
+      expect(screen.getByTestId('review-rail-budget-project')).toBeTruthy()
+      expect(screen.getByTestId(`review-rail-item-${globalRule.id}`)).toBeTruthy()
+      expect(screen.getByTestId(`review-rail-item-${projectRule.id}`)).toBeTruthy()
+
+      // All-Caught-Up Governance State displays 3-card Health Strip (Approved Memories, Policy Cap 280/400, Suppressions)
+      expect(screen.getByTestId('review-inbox-empty')).toBeTruthy()
+      expect(screen.getByTestId('review-governance-strip')).toBeTruthy()
+      expect(screen.getByTestId('review-health-approved').textContent).toContain('2')
+      expect(screen.getByTestId('review-health-policy').textContent).toContain('280 / 400')
+      expect(screen.getByTestId('review-health-suppressions').textContent).toContain('0')
+
+      // Quick Demote from right rail moves projectRule out of baseline immediately and exposes Undo
+      fireEvent.click(screen.getByTestId(`review-rail-demote-${projectRule.id}`))
+      await waitFor(() => {
+        expect(screen.queryByTestId(`review-rail-item-${projectRule.id}`)).toBeNull()
+        expect(screen.getByTestId('review-undo-bar')).toBeTruthy()
+      })
+      fireEvent.click(screen.getByTestId('review-undo-btn'))
+      await waitFor(() => expect(screen.getByTestId(`review-rail-item-${projectRule.id}`)).toBeTruthy())
+
+      // Expand Full Baseline button switches cleanly to Baseline Surface view
+      fireEvent.click(screen.getByTestId('review-rail-expand-baseline'))
+      await waitFor(() => expect(screen.getByTestId('review-baseline-view')).toBeTruthy())
+
+      // Switch back to Inbox and verify Browse Memories CTA navigates to Memories tab
+      fireEvent.click(screen.getByRole('button', { name: 'Inbox' }))
+      await waitFor(() => expect(screen.getByTestId('review-cta-memories')).toBeTruthy())
+      fireEvent.click(screen.getByTestId('review-cta-memories'))
+      await waitFor(() => {
+        expect(screen.getByRole('tab', { name: /Memories/i }).getAttribute('aria-selected')).toBe('true')
+        expect(screen.getByTestId('dmm-canvas-header').textContent).toContain('Memories')
+      })
+
+      // Vertical ArrowDown / ArrowUp keyboard navigation works on rail tabs
+      const memTab = screen.getByRole('tab', { name: /Memories/i })
+      fireEvent.keyDown(memTab, { key: 'ArrowDown' })
+      expect(screen.getByRole('tab', { name: /Review/i }).getAttribute('aria-selected')).toBe('true')
+      fireEvent.keyDown(screen.getByRole('tab', { name: /Review/i }), { key: 'ArrowUp' })
+      expect(screen.getByRole('tab', { name: /Memories/i }).getAttribute('aria-selected')).toBe('true')
+
+      // Canvas header "+ New Memory" button works cleanly from Review tab too
+      fireEvent.click(screen.getByRole('tab', { name: /Review/i }))
+      await waitFor(() => expect(screen.getByTestId('review-tab')).toBeTruthy())
+      fireEvent.click(screen.getByRole('button', { name: /\+ New Memory/i }))
+      await waitFor(() => {
+        expect(screen.getByRole('tab', { name: /Memories/i }).getAttribute('aria-selected')).toBe('true')
+        expect(screen.getByRole('dialog', { name: 'Create Memory' })).toBeTruthy()
+      })
+      fireEvent.keyDown(window, { key: 'Escape' })
+    } finally {
+      engine.dispose()
+    }
+  })
+
+  it('preserves compact single-column layout without desktop L-Shell or split rail in variant="sidebar"', async () => {
+    const { engine, api } = createTempEngine()
+    try {
+      const proj = engine.upsertProject('proj-side', 'Sidebar Repo', '/side')
+      render(
+        React.createElement(MemoryPanel, {
+          api,
+          initialProjectId: proj.projectId,
+          initialTab: 'review',
+          variant: 'sidebar',
+        }),
+      )
+
+      await waitFor(() => expect(screen.getByTestId('review-tab')).toBeTruthy())
+      expect(screen.queryByTestId('dmm-workbench-rail')).toBeNull()
+      expect(screen.queryByTestId('dmm-canvas-header')).toBeNull()
+      expect(screen.queryByTestId('review-baseline-rail')).toBeNull()
+    } finally {
+      engine.dispose()
+    }
+  })
+
+  it('maintains 100% EN/ZH locale parity and semantic-token-only Review & L-Shell CSS rules', () => {
     expect(Object.keys(EN_DICT).sort()).toEqual(Object.keys(ZH_DICT).sort())
     const zh = createFallbackTranslator('zh')
     expect(zh('nav.review')).not.toBe('nav.review')
     expect(zh('approval.approved')).not.toBe('approval.approved')
     expect(zh('rev.op.accept_proposal')).not.toBe('rev.op.accept_proposal')
+    expect(zh('daemon.signOut')).toBe('\u9000\u51fa')
+    expect(zh('workbench.workspace')).not.toBe('workbench.workspace')
 
     for (const selector of [
+      '--dmm-chrome:',
+      '#f3f5f8',
+      '#0b0e14',
+      '.dmm-workbench',
+      'grid-template-columns: 236px minmax(0, 1fr);',
+      '.dmm-rail',
+      '.dmm-canvas-wrap',
+      '.dmm-canvas',
+      '.dmm-canvas-header',
+      '.dmm-workspace-card',
+      '.dmm-review-workbench',
+      'grid-template-columns: minmax(0, 1fr) 320px;',
+      '.dmm-review-rail',
+      '.dmm-governance-empty',
+      '.dmm-governance-strip',
+      'appearance: none;',
+      '@supports (appearance: base-select)',
+      '@media (max-width: 1119px)',
+      '@media (max-width: 959px)',
       '.dmm-review-card',
       '.dmm-review-batch-bar',
       '.dmm-kbd-bar',

@@ -423,3 +423,27 @@ export const UndoIcon = ({ size = 13 }: { size?: number }) => (
     <path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13" />
   </SvgIcon>
 )
+export const MemoriesNavIcon = ({ size = 14, className }: { size?: number; className?: string }) => (
+  <SvgIcon size={size} strokeWidth={1.75} className={className}>
+    <path d="m12 3 8.5 4.25L12 11.5 3.5 7.25 12 3Z" />
+    <path d="m3.5 12 8.5 4.25L20.5 12" />
+    <path d="m3.5 16.75 8.5 4.25 8.5-4.25" />
+  </SvgIcon>
+)
+export const ReviewNavIcon = ({ size = 14, className }: { size?: number; className?: string }) => (
+  <SvgIcon size={size} strokeWidth={1.75} className={className}>
+    <path d="M4 13h4l2 3h4l2-3h4" />
+    <path d="M5.45 5.11 3 13v6a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-6l-2.45-7.89A2 2 0 0 0 16.64 4H7.36a2 2 0 0 0-1.91 1.11Z" />
+  </SvgIcon>
+)
+export const EpisodesNavIcon = ({ size = 14, className }: { size?: number; className?: string }) => (
+  <SvgIcon size={size} strokeWidth={1.75} className={className}>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M12 7.5V12l3 2" />
+  </SvgIcon>
+)
+export const OpsNavIcon = ({ size = 14, className }: { size?: number; className?: string }) => (
+  <SvgIcon size={size} strokeWidth={1.75} className={className}>
+    <path d="M3 12h4l2.5-7 5 14 2.5-7H21" />
+  </SvgIcon>
+)

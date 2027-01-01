@@ -3,7 +3,7 @@
  *
  * - Mounts `@magic-memory/ui` `<MemoryPanel variant="page" />` backed by `/api/magic-memory`.
  * - Bootstraps `?token=` -> `localStorage` -> `history.replaceState` URL stripping (no-referrer safe).
- * - Injects EN/ZH language, Light/Dark theme, and Sign Out controls via `MemoryPanel`'s `headerActions`.
+ * - Injects EN/ZH language, Light/Dark theme, and Sign Out controls via `MemoryPanel`'s `footerActions`.
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -98,8 +98,11 @@ export function DaemonWebApp(): React.ReactElement {
   }, [])
 
   useEffect(() => {
+    if (typeof document === 'undefined') return
     document.documentElement.setAttribute('data-theme', theme)
+    document.documentElement.setAttribute('data-dmm-theme', theme)
     document.documentElement.style.colorScheme = theme
+    document.body.style.backgroundColor = theme === 'dark' ? '#0b0e14' : '#f3f5f8'
     writeStore(THEME_KEY, theme)
   }, [theme])
 
@@ -256,22 +259,38 @@ export function DaemonWebApp(): React.ReactElement {
     [token, handleUnauthorized],
   )
 
-  const shellActions = (
+  const railFooterActions = (
     <>
-      <button type="button" className="dmm-btn" onClick={() => setLang(p => (p === 'zh' ? 'en' : 'zh'))} aria-label={t('daemon.langToggleAria')}>
-        {t('daemon.langToggle')}
-      </button>
-      <button
-        type="button"
-        className="dmm-btn"
-        data-testid="theme-toggle"
-        onClick={() => setTheme(p => (p === 'dark' ? 'light' : 'dark'))}
-        aria-label={theme === 'dark' ? t('daemon.themeToLightAria') : t('daemon.themeToDarkAria')}
-      >
-        <ThemeIcon dark={theme === 'dark'} />
-        <span>{theme === 'dark' ? t('daemon.themeLight') : t('daemon.themeDark')}</span>
-      </button>
-      {token && <button type="button" className="dmm-btn" onClick={handleClearToken} title={t('daemon.signOutTitle')}>{t('daemon.signOut')}</button>}
+      <div className="dmm-rail-util-group">
+        <button
+          type="button"
+          className="dmm-btn dmm-btn-ghost dmm-btn-sm"
+          onClick={() => setLang(p => (p === 'zh' ? 'en' : 'zh'))}
+          aria-label={t('daemon.langToggleAria')}
+        >
+          {t('daemon.langToggle')}
+        </button>
+        <button
+          type="button"
+          className="dmm-btn dmm-btn-ghost dmm-btn-sm"
+          data-testid="theme-toggle"
+          onClick={() => setTheme(p => (p === 'dark' ? 'light' : 'dark'))}
+          aria-label={theme === 'dark' ? t('daemon.themeToLightAria') : t('daemon.themeToDarkAria')}
+        >
+          <ThemeIcon dark={theme === 'dark'} />
+          <span>{theme === 'dark' ? t('daemon.themeLight') : t('daemon.themeDark')}</span>
+        </button>
+      </div>
+      {token && (
+        <button
+          type="button"
+          className="dmm-btn dmm-btn-ghost dmm-btn-sm"
+          onClick={handleClearToken}
+          title={t('daemon.signOutTitle')}
+        >
+          {t('daemon.signOut')}
+        </button>
+      )}
     </>
   )
 
@@ -283,21 +302,21 @@ export function DaemonWebApp(): React.ReactElement {
         theme={theme}
         t={t}
         externalRefreshToken={externalRefreshToken}
-        headerActions={shellActions}
+        footerActions={railFooterActions}
       />
     )
   }
 
   return (
-    <div className="dmm-page" data-dmm-theme={theme}>
-      <div className="dmm-root" style={{ justifyContent: 'center', alignItems: 'center', padding: 24 }}>
-        <div className="dmm-card" style={{ width: 'min(440px, 100%)', padding: 22, gap: 14 }}>
+    <div className="dmm-page dmm-auth-page" data-dmm-theme={theme}>
+      <div className="dmm-auth-shell">
+        <div className="dmm-card dmm-auth-card">
           <div className="dmm-row-between">
             <div className="dmm-title-group">
               <span className="dmm-title-icon"><MagicMemoryIcon size={17} /></span>
               <span className="dmm-title">{t('tab.title')}</span>
             </div>
-            <div className="dmm-row">{shellActions}</div>
+            <div className="dmm-row">{railFooterActions}</div>
           </div>
           <h1 className="dmm-section-title">{t('daemon.authTitle')}</h1>
           <p className="dmm-section-desc" style={{ margin: 0 }}>{t('daemon.authDesc')}</p>
