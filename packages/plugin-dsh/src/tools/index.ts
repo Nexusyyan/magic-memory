@@ -10,9 +10,11 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolCallView, type ToolResultView } from '@deepseek-ai/dsh-tools'
 import {
+  CTX_MEMORY_TOOL_DESCRIPTION,
   MEMORY_CATEGORIES,
   executeCtxMemory,
   executeCtxSearch,
+  type ApprovalState,
   type MemoryCategory,
   type SearchSource,
 } from '@magic-memory/core'
@@ -57,14 +59,7 @@ export function registerMagicMemoryTools(ctx: Context, service: MagicMemoryServi
   ctx.tools.register(
     defineTool({
       name: 'ctx_memory',
-      description: [
-        'Manage durable cross-session project memories and global user profile.',
-        'Actions: write, update, archive (single id or batch ids), restore, merge, get, list, history, revert.',
-        'Categories: PROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, NAMING, USER_PROFILE.',
-        'Proactively update, archive, or merge whenever code changes invalidate an existing [#id] memory or you spot stale, duplicate, cross-project, or ephemeral entries.',
-        'Use history and revert to inspect revision lineage and roll back unintended edits.',
-        'Store only durable, high-signal facts (never secrets or temporary debug output).',
-      ].join(' '),
+      description: CTX_MEMORY_TOOL_DESCRIPTION,
       parameters: {
         action: { type: 'string', required: true, enum: ['write', 'update', 'archive', 'restore', 'merge', 'get', 'list', 'history', 'revert'] as const, description: 'Operation to perform on the memory store.' },
         id: { type: 'integer', description: 'Memory id (for get, history, update, archive, restore, revert, or merge target).' },
@@ -76,10 +71,13 @@ export function registerMagicMemoryTools(ctx: Context, service: MagicMemoryServi
         content: { type: 'string', description: 'Concise factual memory statement (required for write and merge; optional for update).' },
         scope: { type: 'string', enum: ['project', 'global', 'all'] as const, description: 'Scope: "project" (default), "global" (user profile), or "all" (for list).' },
         status: { type: 'string', enum: ['active', 'archived', 'superseded', 'all'] as const, description: 'Optional status filter for action "list" (default "active").' },
+        approval_state: { type: 'string', enum: ['pending', 'approved', 'demoted'] as const, description: 'Optional approval state filter for action "list" (pending, approved, demoted).' },
         importance: { type: 'integer', description: 'Importance score 1-100 (default 55). Higher scores survive tight budgets.' },
         pinned: { type: 'boolean', description: 'Pin high-priority memory so it is prioritized in baseline injection and protected from auto-archive.' },
         reason: { type: 'string', description: 'Optional reason for mutation or archiving.' },
         force: { type: 'boolean', description: 'Bypass soft write-gate duplicate/noise checks on action="write" (never bypasses hard secret redaction).' },
+        dry_run: { type: 'boolean', description: 'Preview mutation without modifying SQLite.' },
+        confirm: { type: 'boolean', description: 'Explicit confirmation required for destructive bulk archive (>=5 ids).' },
         cross_project: { type: 'boolean', description: 'Explicitly authorize mutating (update/archive/restore/merge/revert) a memory owned by a different project than the active workspace context.' },
         limit: { type: 'integer', description: 'Maximum rows to return for action "list" or "history" (default 50).' },
         project_id: { type: 'string', description: 'Optional project id, path, or display name override.' },
@@ -106,7 +104,12 @@ export function registerMagicMemoryTools(ctx: Context, service: MagicMemoryServi
         const { defaultCwd, sessionId, isSubagent } = await buildExecContext(ctx, exec)
         const res = await executeCtxMemory(
           service.engine,
-          { ...args, category: args.category as MemoryCategory | undefined, session_id: sessionId },
+          {
+            ...args,
+            category: args.category as MemoryCategory | undefined,
+            approval_state: args.approval_state as ApprovalState | undefined,
+            session_id: sessionId,
+          },
           { defaultCwd, sourceHarness: 'dsh', isSubagent },
           exec.signal,
         )

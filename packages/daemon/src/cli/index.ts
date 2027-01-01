@@ -34,6 +34,9 @@ import { parseArgs } from 'node:util'
 import {
   ALL_PROJECTS_SCOPE,
   DREAM_TASK_NAMES,
+  GLOBAL_PROJECT_ID,
+  IDEAL_MEMORY_MAX_CHARS,
+  IDEAL_MEMORY_MIN_CHARS,
   MEMORY_CATEGORIES,
   MemoryEngine,
   QueueWorker,
@@ -46,6 +49,7 @@ import {
   executeCtxSearch,
   formatCliErrorEnvelope,
   formatCliSuccessEnvelope,
+  getMemoryMaxCharsForCategory,
   normalizeHarnessId,
   readRecentStructuredLogs,
   readSharedConfigFile,
@@ -53,16 +57,24 @@ import {
   resolveSharedConfigPath,
   resolveSharedDbPath,
   resolveSharedHomeDir,
+  resolveToolProjectContext,
+  validateMemoryPolicy,
   writeStructuredLog,
   type AppErrorCode,
+  type ApprovalState,
+  type BaselinePreviewResponse,
   type DreamTaskName,
   type HarnessId,
   type LogLevel,
   type MemoryCategory,
+  type MemoryRecord,
+  type RejectionSuppressionRecord,
+  type ReviewBucket,
+  type ReviewQueueResponse,
 } from '@magic-memory/core'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
-import { DaemonToolProxy } from '../client/daemon-client.js'
+import { DaemonToolProxy, callDaemonRpc, probeLocalDaemon } from '../client/daemon-client.js'
 import { MAGIC_MEMORY_MCP_INSTRUCTIONS, registerMemoryMcpTools } from '../mcp/tools.js'
 import {
   CORE_VERSION,
@@ -433,6 +445,8 @@ const CLI_PARSE_OPTIONS = {
   category: { type: 'string' },
   scope: { type: 'string' },
   status: { type: 'string' },
+  approval: { type: 'string' },
+  bucket: { type: 'string' },
   content: { type: 'string' },
   importance: { type: 'string' },
   reason: { type: 'string' },
@@ -525,6 +539,179 @@ async function withEngine<T>(
   }
 }
 
+const VALID_APPROVAL_FILTERS = new Set<string>(['pending', 'approved', 'demoted', 'all'])
+const VALID_REVIEW_BUCKETS = new Set<string>(['all', 'pending', 'proposals', 'issues'])
+
+function parsePositiveIntStrict(raw: string | undefined): number | null {
+  if (!raw) return null
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) return null
+  const num = Number(trimmed)
+  return Number.isSafeInteger(num) && num > 0 ? num : null
+}
+
+function parsePositiveIntArgs(rawArgs: readonly string[]): number[] | null {
+  if (rawArgs.length === 0) return null
+  const out: number[] = []
+  const seen = new Set<number>()
+  for (const raw of rawArgs) {
+    const id = parsePositiveIntStrict(raw)
+    if (id === null) return null
+    if (!seen.has(id)) {
+      seen.add(id)
+      out.push(id)
+    }
+  }
+  return out
+}
+
+function parseOptionalPositiveIntFlag(
+  values: CliFlagValues,
+  key: string,
+  fallback: number,
+): { readonly ok: true; readonly value: number } | { readonly ok: false; readonly raw: string } {
+  const raw = values[key]
+  if (raw === undefined) return { ok: true, value: fallback }
+  if (typeof raw !== 'string') return { ok: false, raw: String(raw) }
+  const parsed = parsePositiveIntStrict(raw)
+  if (parsed === null) return { ok: false, raw }
+  return { ok: true, value: parsed }
+}
+
+function mapDaemonRpcError(code: string, message: string): {
+  readonly code: AppErrorCode
+  readonly message: string
+  readonly hint: string
+} {
+  if (code === 'magic-memory/not-found') {
+    return { code: 'NOT_FOUND', message, hint: defaultHintForCode('NOT_FOUND') }
+  }
+  if (code === 'magic-memory/forbidden') {
+    return { code: 'FORBIDDEN', message, hint: defaultHintForCode('FORBIDDEN') }
+  }
+  if (code.startsWith('magic-memory/invalid-')) {
+    return { code: 'INVALID_ARGUMENT', message, hint: defaultHintForCode('INVALID_ARGUMENT') }
+  }
+  const classified = classifyError(new Error(message))
+  return { code: classified.code, message: classified.message, hint: classified.hint }
+}
+
+async function tryCallActiveDaemonRpc(
+  effectiveDbPath: string,
+  cliEnv: NodeJS.ProcessEnv,
+  tokenPath: string | undefined,
+  op: string,
+  payload: Record<string, unknown>,
+): Promise<
+  | { readonly proxied: false }
+  | { readonly proxied: true; readonly ok: true; readonly value: unknown }
+  | { readonly proxied: true; readonly ok: false; readonly code: AppErrorCode; readonly message: string; readonly hint: string }
+> {
+  if (
+    !effectiveDbPath
+    || effectiveDbPath === ':memory:'
+    || cliEnv['MAGIC_MEMORY_DISABLE_DAEMON_PROXY']?.trim() === '1'
+  ) {
+    return { proxied: false }
+  }
+  const probe = await probeLocalDaemon({
+    env: cliEnv,
+    tokenPath,
+    expectedDbPath: effectiveDbPath,
+    timeoutMs: 400,
+  })
+  if (!probe.ok || !probe.dbMatches || !probe.token || !probe.health.dbPath) {
+    return { proxied: false }
+  }
+  try {
+    const env = await callDaemonRpc(
+      { url: probe.url, token: probe.token, timeoutMs: 15_000 },
+      op,
+      payload,
+      { defaultHarness: 'cli', allowAdminRpc: false },
+    )
+    if (env.ok) {
+      return { proxied: true, ok: true, value: env.value }
+    }
+    const mapped = mapDaemonRpcError(env.error.code, env.error.message)
+    return { proxied: true, ok: false, ...mapped }
+  } catch {
+    return { proxied: false }
+  }
+}
+
+function formatReviewQueueHuman(res: ReviewQueueResponse): string {
+  const header =
+    `Review queue (${res.projectId}, bucket=${res.bucket}): `
+    + `all=${res.counts.all} (pending=${res.counts.pending}, proposals=${res.counts.proposals}, issues=${res.counts.issues})`
+  if (res.items.length === 0) {
+    return `${header}\nNo items pending review.`
+  }
+  const lines = [header]
+  for (const item of res.items) {
+    const m = item.memory
+    const flagsText = [
+      item.primaryKind,
+      m.category,
+      item.projectName,
+      `${m.content.length}/${item.maxChars}ch`,
+      ...(item.willEnterBaseline ? ['baseline'] : []),
+      ...(m.verificationState === 'conflict' || m.verificationState === 'stale' ? [m.verificationState] : []),
+    ].join(' ')
+    lines.push(`- [#${m.id} ${flagsText}] ${m.content}`)
+    if (m.proposalOp) {
+      const proposalDetail = m.proposalOp === 'update' && m.proposalContent
+        ? ` -> "${m.proposalContent}"`
+        : ''
+      const reasonSuffix = m.proposalReason ? ` (${m.proposalReason})` : ''
+      lines.push(`    proposal(${m.proposalOp})${proposalDetail}${reasonSuffix}`)
+    }
+  }
+  return lines.join('\n')
+}
+
+function formatBaselinePreviewHuman(res: BaselinePreviewResponse): string {
+  const lines = [
+    `Baseline preview for ${res.displayName} (${res.projectId}): ${res.totalEstimatedTokens} est. tokens`,
+    `  User Profile:     ${res.userProfileBudget.includedCount}/${res.userProfileBudget.eligibleCount} items `
+      + `(${res.userProfileBudget.usedTokens}/${res.userProfileBudget.budgetTokens} tokens`
+      + `${res.userProfileBudget.overBudget ? ', OVER BUDGET' : ''})`,
+    `  Project Baseline: ${res.projectBudget.includedCount}/${res.projectBudget.eligibleCount} items `
+      + `(${res.projectBudget.usedTokens}/${res.projectBudget.budgetTokens} tokens`
+      + `${res.projectBudget.overBudget ? ', OVER BUDGET' : ''})`,
+  ]
+  if (res.userProfile.length === 0 && res.projectMemories.length === 0) {
+    lines.push('  (no approved baseline memories)')
+    return lines.join('\n')
+  }
+  if (res.userProfile.length > 0) {
+    lines.push('User Profile:')
+    for (const item of res.userProfile) {
+      lines.push(`  - [#${item.memory.id} ~${item.estimatedTokens}t${item.truncated ? ' TRUNCATED' : ''}] ${item.renderedLine}`)
+    }
+  }
+  if (res.projectMemories.length > 0) {
+    lines.push('Project Memories:')
+    for (const item of res.projectMemories) {
+      lines.push(`  - [#${item.memory.id} ${item.memory.category} ~${item.estimatedTokens}t${item.truncated ? ' TRUNCATED' : ''}] ${item.renderedLine}`)
+    }
+  }
+  return lines.join('\n')
+}
+
+function formatSuppressionsHuman(suppressions: readonly RejectionSuppressionRecord[]): string {
+  if (suppressions.length === 0) {
+    return 'No human rejection suppressions recorded.'
+  }
+  return [
+    `Human rejection suppressions (${suppressions.length}):`,
+    ...suppressions.map(s =>
+      `- [#${s.id} ${s.category} ${s.projectName}${s.hasEmbedding ? ' +vec' : ''}] ${s.contentPreview}`
+      + `${s.reason ? ` -- reason: ${s.reason}` : ''}`,
+    ),
+  ].join('\n')
+}
+
 function formatHumanError(code: AppErrorCode, message: string, hint: string): string {
   return `error [${code}]: ${message}\nhint: ${hint}\n`
 }
@@ -548,10 +735,17 @@ function printHelp(writeOut: (s: string) => void): void {
       '  magic-memory debug-bundle --out <path.zip> [--lines <n>] [--profile <dir>] [--json]',
       '  magic-memory mcp [--print-config] [--harness <id>] [--profile <dir>] [--cwd <dir>] [--json]',
       '  magic-memory mcp-stdio [--harness <id>] [--profile <dir>] [--db <path>] [--cwd <dir>]',
-      '  magic-memory memory list [--project <id>] [--scope project|global|all] [--status active|archived|superseded|all] [--category <cat>] [--limit <n>] [--json]',
+      '  magic-memory memory list [--project <id>] [--scope project|global|all] [--status active|archived|superseded|all] [--approval pending|approved|demoted|all] [--category <cat>] [--limit <n>] [--json]',
       '  magic-memory memory get <id> [--json]',
       '  magic-memory memory write --content <text> [--category <cat>] [--scope project|global] [--project <id>] [--cwd <dir>] [--importance <n>] [--pinned] [--dry-run] [--json]',
       '  magic-memory memory archive <id> [--reason <text>] [--dry-run] [--json]',
+      '  magic-memory review list [--project <id>|*] [--cwd <dir>] [--bucket all|pending|proposals|issues] [--limit <n>] [--json]',
+      '  magic-memory review baseline [--project <id>|--cwd <dir>] [--json]',
+      '  magic-memory review approve <id...> [--reason <text>] [--dry-run] [--json]',
+      '  magic-memory review demote <id...> [--reason <text>] [--dry-run] [--json]',
+      '  magic-memory review reject <id...> [--reason <text>] [--dry-run] [--json]',
+      '  magic-memory review proposal accept|dismiss <id> [--reason <text>] [--dry-run] [--json]',
+      '  magic-memory review suppressions list|remove [<id>] [--project <id>|*] [--limit <n>] [--dry-run] [--json]',
       '  magic-memory search <query> [--project <id>] [--cwd <dir>] [--all-projects] [--limit <n>] [--json]',
       '  magic-memory daemon start [--host 127.0.0.1] [--port 19456] [--profile <dir>] [--db <path>]',
       '  magic-memory daemon status [--host 127.0.0.1] [--port 19456] [--profile <dir>] [--json]',
@@ -638,7 +832,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
         version: DAEMON_VERSION,
         commands: [
           'status', 'doctor', 'logs', 'debug-bundle', 'mcp', 'mcp-stdio',
-          'memory', 'search', 'daemon', 'queue', 'snapshot', 'project', 'dream',
+          'memory', 'review', 'search', 'daemon', 'queue', 'snapshot', 'project', 'dream',
         ],
       })
     } else {
@@ -828,22 +1022,33 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
     }
 
     if (cmd === 'memory') {
-      return await withEngine(effectiveDbPath, cliEnv, async engine => {
-        const execOpts = {
-          defaultCwd: flagString(flags, 'cwd') ?? process.cwd(),
-          sourceHarness: 'cli' as const,
-          env: cliEnv,
-          auditSource: 'cli' as const,
+      const tokenFlag = flagString(flags, 'token-file')
+      if (sub === 'list') {
+        const category = flagString(flags, 'category') as MemoryCategory | undefined
+        if (category && !MEMORY_CATEGORIES.includes(category)) {
+          return emitError(
+            'INVALID_ARGUMENT',
+            `Invalid category "${category}". Expected one of: ${MEMORY_CATEGORIES.join(', ')}`,
+            defaultHintForCode('INVALID_ARGUMENT'),
+            2,
+          )
         }
-        if (sub === 'list') {
-          const category = flagString(flags, 'category') as MemoryCategory | undefined
-          if (category && !MEMORY_CATEGORIES.includes(category)) {
-            return emitError(
-              'INVALID_ARGUMENT',
-              `Invalid category "${category}". Expected one of: ${MEMORY_CATEGORIES.join(', ')}`,
-              defaultHintForCode('INVALID_ARGUMENT'),
-              2,
-            )
+        const rawApproval = flagString(flags, 'approval')?.toLowerCase()
+        if (rawApproval && !VALID_APPROVAL_FILTERS.has(rawApproval)) {
+          return emitError(
+            'INVALID_ARGUMENT',
+            `Invalid approval filter "${rawApproval}". Expected one of: pending, approved, demoted, all.`,
+            'Example: magic-memory memory list --approval pending --json',
+            2,
+          )
+        }
+        const approvalState = rawApproval && rawApproval !== 'all' ? (rawApproval as ApprovalState) : undefined
+        return await withEngine(effectiveDbPath, cliEnv, async engine => {
+          const execOpts = {
+            defaultCwd: flagString(flags, 'cwd') ?? process.cwd(),
+            sourceHarness: 'cli' as const,
+            env: cliEnv,
+            auditSource: 'cli' as const,
           }
           const res = await executeCtxMemory(engine, {
             action: 'list',
@@ -852,6 +1057,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
             scope: (flagString(flags, 'scope') as 'project' | 'global' | 'all' | undefined) ?? 'all',
             status: (flagString(flags, 'status') as 'active' | 'archived' | 'superseded' | 'all' | undefined) ?? 'active',
             category,
+            approval_state: approvalState,
             limit: flagNumber(flags, 'limit', 50),
           }, execOpts)
           if (!res.ok) {
@@ -860,11 +1066,20 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
           }
           emitSuccess(res.data, res.text)
           return 0
+        })
+      }
+
+      if (sub === 'get') {
+        const id = parsePositiveIntStrict(arg2)
+        if (id === null) {
+          return emitError('INVALID_ARGUMENT', 'Usage: magic-memory memory get <id> [--json]', defaultHintForCode('INVALID_ARGUMENT'), 2)
         }
-        if (sub === 'get') {
-          const id = Number(arg2)
-          if (!Number.isInteger(id) || id <= 0) {
-            return emitError('INVALID_ARGUMENT', 'Usage: magic-memory memory get <id> [--json]', defaultHintForCode('INVALID_ARGUMENT'), 2)
+        return await withEngine(effectiveDbPath, cliEnv, async engine => {
+          const execOpts = {
+            defaultCwd: flagString(flags, 'cwd') ?? process.cwd(),
+            sourceHarness: 'cli' as const,
+            env: cliEnv,
+            auditSource: 'cli' as const,
           }
           const res = await executeCtxMemory(engine, { action: 'get', id }, execOpts)
           if (!res.ok) {
@@ -873,49 +1088,203 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
           }
           emitSuccess(res.data, res.text)
           return 0
+        })
+      }
+
+      if (sub === 'write') {
+        const content = (flagString(flags, 'content') ?? arg2 ?? '').trim()
+        if (!content) {
+          return emitError(
+            'INVALID_ARGUMENT',
+            'Content is required for `memory write`. Pass `--content <text>` or a positional argument.',
+            'Example: magic-memory memory write --content "Use strict TS" --category PROJECT_RULES --json',
+            2,
+          )
         }
-        if (sub === 'write') {
-          const content = flagString(flags, 'content') ?? arg2
-          if (!content) {
-            return emitError(
-              'INVALID_ARGUMENT',
-              'Content is required for `memory write`. Pass `--content <text>` or a positional argument.',
-              'Example: magic-memory memory write --content "Use strict TS" --category PROJECT_RULES --json',
-              2,
-            )
-          }
-          const category = flagString(flags, 'category') as MemoryCategory | undefined
-          if (category && !MEMORY_CATEGORIES.includes(category)) {
-            return emitError(
-              'INVALID_ARGUMENT',
-              `Invalid category "${category}". Expected one of: ${MEMORY_CATEGORIES.join(', ')}`,
-              defaultHintForCode('INVALID_ARGUMENT'),
-              2,
-            )
-          }
-          const res = await executeCtxMemory(engine, {
-            action: 'write',
-            content,
+        const rawScope = flagString(flags, 'scope')?.toLowerCase()
+        if (rawScope && rawScope !== 'project' && rawScope !== 'global') {
+          return emitError(
+            'INVALID_ARGUMENT',
+            `Invalid scope "${rawScope}". Expected "project" or "global".`,
+            defaultHintForCode('INVALID_ARGUMENT'),
+            2,
+          )
+        }
+        const rawCategory = flagString(flags, 'category') as MemoryCategory | undefined
+        if (rawCategory && !MEMORY_CATEGORIES.includes(rawCategory)) {
+          return emitError(
+            'INVALID_ARGUMENT',
+            `Invalid category "${rawCategory}". Expected one of: ${MEMORY_CATEGORIES.join(', ')}`,
+            defaultHintForCode('INVALID_ARGUMENT'),
+            2,
+          )
+        }
+        const rawProject = flagString(flags, 'project')
+        const isGlobal =
+          rawScope === 'global'
+          || rawCategory === 'USER_PROFILE'
+          || rawProject === GLOBAL_PROJECT_ID
+        if (!isGlobal && rawProject === ALL_PROJECTS_SCOPE) {
+          return emitError(
+            'INVALID_ARGUMENT',
+            'Cannot write a project memory to wildcard project "*". Pass `--cwd <dir>` or a registered `--project <id>`, or `--scope global`.',
+            defaultHintForCode('INVALID_ARGUMENT'),
+            2,
+          )
+        }
+        const scope: 'project' | 'global' = isGlobal ? 'global' : 'project'
+        const category: MemoryCategory = isGlobal ? 'USER_PROFILE' : (rawCategory ?? 'PROJECT_RULES')
+        const maxChars = getMemoryMaxCharsForCategory(category)
+        const policyCheck = validateMemoryPolicy({
+          content,
+          category,
+          actorKind: 'user',
+          label: 'Memory content',
+        })
+        if (!policyCheck.ok) {
+          const errCode: AppErrorCode = policyCheck.code === 'SECRET_DETECTED' ? 'SECRET_DETECTED' : 'INVALID_ARGUMENT'
+          const hint = policyCheck.code === 'SECRET_DETECTED'
+            ? defaultHintForCode('SECRET_DETECTED')
+            : policyCheck.code === 'LENGTH_EXCEEDED'
+              ? `Keep ${category} memories within <= ${maxChars} chars (${IDEAL_MEMORY_MIN_CHARS}-${IDEAL_MEMORY_MAX_CHARS} chars ideal) and split distinct topics into separate records.`
+              : defaultHintForCode('INVALID_ARGUMENT')
+          return emitError(errCode, policyCheck.reason ?? 'Memory content failed policy validation.', hint, 1, cliEnv, effectiveDbPath)
+        }
+
+        const importance = flags['importance'] !== undefined ? flagNumber(flags, 'importance', 60) : 60
+        const pinned = flagBool(flags, 'pinned')
+        const dryRun = flagBool(flags, 'dry-run')
+        const cwdFlag = flagString(flags, 'cwd')
+        const reasonFlag = flagString(flags, 'reason')
+
+        if (!dryRun) {
+          const rpcRes = await tryCallActiveDaemonRpc(effectiveDbPath, cliEnv, tokenFlag, 'memories.create', {
+            ...(rawProject ? { projectId: rawProject } : {}),
+            ...(cwdFlag ? { cwd: cwdFlag } : (!rawProject && !isGlobal ? { cwd: process.cwd() } : {})),
             category,
-            scope: (flagString(flags, 'scope') as 'project' | 'global' | undefined),
-            project_id: flagString(flags, 'project'),
-            cwd: flagString(flags, 'cwd'),
-            importance: flags['importance'] !== undefined ? flagNumber(flags, 'importance', 60) : undefined,
-            pinned: flagBool(flags, 'pinned'),
-            force: flagBool(flags, 'force'),
-            dry_run: flagBool(flags, 'dry-run'),
-          }, execOpts)
-          if (!res.ok) {
-            const errObj = res.data['error'] as { code?: AppErrorCode; message?: string; hint?: string } | undefined
-            return emitError(errObj?.code ?? 'INTERNAL_ERROR', errObj?.message ?? res.text, errObj?.hint, 1, cliEnv, effectiveDbPath)
+            scope,
+            content,
+            importance,
+            pinned,
+            ...(reasonFlag ? { reason: reasonFlag } : {}),
+          })
+          if (rpcRes.proxied) {
+            if (!rpcRes.ok) {
+              return emitError(rpcRes.code, rpcRes.message, rpcRes.hint, 1, cliEnv, effectiveDbPath)
+            }
+            const writeRes = rpcRes.value as {
+              readonly action: 'created' | 'deduplicated'
+              readonly memory: MemoryRecord
+              readonly nearDuplicates: readonly { id: number; similarity: number; preview: string }[]
+            }
+            const mem = writeRes.memory
+            const memMaxChars = getMemoryMaxCharsForCategory(mem.category)
+            const summary = writeRes.action === 'created'
+              ? `Created memory #${mem.id} [${mem.category}] (approvalState=${mem.approvalState}, importance=${mem.importance}, ${mem.content.length}/${memMaxChars} chars).`
+              : `Deduplicated into existing memory #${mem.id} [${mem.category}] (approvalState=${mem.approvalState}).`
+            emitSuccess({
+              projectId: mem.projectId,
+              action: writeRes.action,
+              approvalState: mem.approvalState,
+              charLength: mem.content.length,
+              maxChars: memMaxChars,
+              memory: mem,
+              nearDuplicates: writeRes.nearDuplicates,
+            }, summary)
+            return 0
           }
-          emitSuccess(res.data, res.text)
-          return 0
         }
-        if (sub === 'archive') {
-          const id = Number(arg2)
-          if (!Number.isInteger(id) || id <= 0) {
-            return emitError('INVALID_ARGUMENT', 'Usage: magic-memory memory archive <id> [--reason <text>] [--dry-run] [--json]', defaultHintForCode('INVALID_ARGUMENT'), 2)
+
+        return await withEngine(effectiveDbPath, cliEnv, async engine => {
+          if (!engine.getConfig().enabled) {
+            return emitError('DISABLED', 'Magic Memory is currently disabled.', defaultHintForCode('DISABLED'), 1, cliEnv, effectiveDbPath)
+          }
+          const resolvedCtx = isGlobal
+            ? { projectId: GLOBAL_PROJECT_ID, displayName: 'Global User Profile' }
+            : await resolveToolProjectContext(
+                engine,
+                { project_id: rawProject, cwd: cwdFlag },
+                { defaultCwd: cwdFlag ?? process.cwd(), createIfMissing: !dryRun },
+              )
+          const targetProjectId = isGlobal ? GLOBAL_PROJECT_ID : resolvedCtx.projectId
+
+          if (dryRun) {
+            emitSuccess(
+              {
+                dryRun: true,
+                projectId: targetProjectId,
+                action: 'write',
+                preview: {
+                  projectId: targetProjectId,
+                  category,
+                  scope,
+                  content,
+                  approvalState: 'approved' as ApprovalState,
+                  charLength: content.length,
+                  maxChars,
+                  importance,
+                  pinned,
+                },
+              },
+              `[dry-run] Would write memory [${category}] in ${targetProjectId} (scope=${scope}, approvalState=approved, ${content.length}/${maxChars} chars, importance=${importance}).`,
+            )
+            return 0
+          }
+
+          const res = engine.writeMemory({
+            projectId: targetProjectId,
+            category,
+            content,
+            importance,
+            scope,
+            pinned,
+            sourceKind: 'user',
+            sourceHarness: 'cli',
+            actor: {
+              actorKind: 'user',
+              actorHarness: 'cli',
+              reason: reasonFlag ?? null,
+            },
+          })
+          emitAuditEvent({
+            source: 'cli',
+            action: `memory.${res.action}`,
+            objectId: res.memory.id,
+            detail: { projectId: targetProjectId, category, scope, approvalState: res.memory.approvalState },
+            env: cliEnv,
+            dbPath: engine.storage.path,
+          })
+          const memMaxChars = getMemoryMaxCharsForCategory(res.memory.category)
+          const summary = res.action === 'created'
+            ? `Created memory #${res.memory.id} [${res.memory.category}] (approvalState=${res.memory.approvalState}, importance=${res.memory.importance}, ${res.memory.content.length}/${memMaxChars} chars).`
+            : `Deduplicated into existing memory #${res.memory.id} [${res.memory.category}] (approvalState=${res.memory.approvalState}).`
+          emitSuccess(
+            {
+              projectId: targetProjectId,
+              action: res.action,
+              approvalState: res.memory.approvalState,
+              charLength: res.memory.content.length,
+              maxChars: memMaxChars,
+              memory: res.memory,
+              nearDuplicates: res.nearDuplicates,
+            },
+            summary,
+          )
+          return 0
+        })
+      }
+
+      if (sub === 'archive') {
+        const id = parsePositiveIntStrict(arg2)
+        if (id === null) {
+          return emitError('INVALID_ARGUMENT', 'Usage: magic-memory memory archive <id> [--reason <text>] [--dry-run] [--json]', defaultHintForCode('INVALID_ARGUMENT'), 2)
+        }
+        return await withEngine(effectiveDbPath, cliEnv, async engine => {
+          const execOpts = {
+            defaultCwd: flagString(flags, 'cwd') ?? process.cwd(),
+            sourceHarness: 'cli' as const,
+            env: cliEnv,
+            auditSource: 'cli' as const,
           }
           const res = await executeCtxMemory(engine, {
             action: 'archive',
@@ -933,14 +1302,518 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
           }
           emitSuccess(res.data, res.text)
           return 0
+        })
+      }
+
+      return emitError(
+        'INVALID_ARGUMENT',
+        `Unknown memory subcommand: ${String(sub ?? '(none)')}`,
+        'Valid subcommands: list, get, write, archive.',
+        2,
+      )
+    }
+
+    if (cmd === 'review') {
+      const tokenFlag = flagString(flags, 'token-file')
+      const dryRun = flagBool(flags, 'dry-run')
+      const reasonFlag = flagString(flags, 'reason')
+      const projectFlag = flagString(flags, 'project')
+      const cwdFlag = flagString(flags, 'cwd')
+      const userActor = (fallbackReason?: string) => ({
+        actorKind: 'user' as const,
+        actorHarness: 'cli' as const,
+        reason: reasonFlag ?? fallbackReason ?? null,
+      })
+
+      if (sub === 'list') {
+        const rawBucket = (flagString(flags, 'bucket') ?? 'all').toLowerCase()
+        if (!VALID_REVIEW_BUCKETS.has(rawBucket)) {
+          return emitError(
+            'INVALID_ARGUMENT',
+            `Invalid review bucket "${rawBucket}". Expected one of: all, pending, proposals, issues.`,
+            'Example: magic-memory review list --bucket pending --json',
+            2,
+          )
         }
+        const limitCheck = parseOptionalPositiveIntFlag(flags, 'limit', 100)
+        if (!limitCheck.ok) {
+          return emitError(
+            'INVALID_ARGUMENT',
+            `Invalid --limit value "${limitCheck.raw}". Expected a positive integer.`,
+            'Example: magic-memory review list --limit 50 --json',
+            2,
+          )
+        }
+        const bucket = rawBucket as ReviewBucket
+        const limit = limitCheck.value
+
+        const rpcPayload: Record<string, unknown> = {
+          bucket,
+          limit,
+          ...(projectFlag ? { projectId: projectFlag } : {}),
+          ...(!projectFlag && cwdFlag ? { cwd: cwdFlag } : {}),
+        }
+        const rpcRes = await tryCallActiveDaemonRpc(effectiveDbPath, cliEnv, tokenFlag, 'review.list', rpcPayload)
+        if (rpcRes.proxied) {
+          if (!rpcRes.ok) {
+            return emitError(rpcRes.code, rpcRes.message, rpcRes.hint, 1, cliEnv, effectiveDbPath)
+          }
+          const queueRes = rpcRes.value as ReviewQueueResponse
+          emitSuccess(queueRes, formatReviewQueueHuman(queueRes))
+          return 0
+        }
+
+        return await withEngine(effectiveDbPath, cliEnv, async engine => {
+          let scopedProjectId: string = ALL_PROJECTS_SCOPE
+          if (projectFlag && projectFlag !== ALL_PROJECTS_SCOPE) {
+            const resolved = await resolveToolProjectContext(
+              engine,
+              { project_id: projectFlag },
+              { createIfMissing: false },
+            )
+            scopedProjectId = resolved.projectId
+          } else if (!projectFlag && cwdFlag) {
+            const resolved = await resolveToolProjectContext(
+              engine,
+              { cwd: cwdFlag },
+              { createIfMissing: false },
+            )
+            scopedProjectId = resolved.projectId
+          }
+          const queueRes = engine.listReviewQueue({ projectId: scopedProjectId, bucket, limit })
+          emitSuccess(queueRes, formatReviewQueueHuman(queueRes))
+          return 0
+        }, { readOnlyConfig: true })
+      }
+
+      if (sub === 'baseline') {
+        const rpcPayload: Record<string, unknown> = {
+          ...(projectFlag ? { projectId: projectFlag } : {}),
+          ...(cwdFlag ? { cwd: cwdFlag } : {}),
+        }
+        const rpcRes = await tryCallActiveDaemonRpc(effectiveDbPath, cliEnv, tokenFlag, 'review.baselinePreview', rpcPayload)
+        if (rpcRes.proxied) {
+          if (!rpcRes.ok) {
+            return emitError(rpcRes.code, rpcRes.message, rpcRes.hint, 1, cliEnv, effectiveDbPath)
+          }
+          const preview = rpcRes.value as BaselinePreviewResponse
+          emitSuccess(preview, formatBaselinePreviewHuman(preview))
+          return 0
+        }
+
+        return await withEngine(effectiveDbPath, cliEnv, async engine => {
+          let targetProjectId: string
+          if (projectFlag || cwdFlag) {
+            const resolved = await resolveToolProjectContext(
+              engine,
+              { project_id: projectFlag, cwd: cwdFlag },
+              { defaultCwd: cwdFlag ?? process.cwd(), createIfMissing: false },
+            )
+            targetProjectId = resolved.projectId
+          } else {
+            const firstProj = engine.listProjects()[0]
+            if (firstProj) {
+              targetProjectId = firstProj.projectId
+            } else {
+              const resolved = await resolveToolProjectContext(
+                engine,
+                {},
+                { defaultCwd: process.cwd(), createIfMissing: false },
+              )
+              targetProjectId = resolved.projectId
+            }
+          }
+          const preview = engine.previewBaseline(targetProjectId)
+          emitSuccess(preview, formatBaselinePreviewHuman(preview))
+          return 0
+        }, { readOnlyConfig: true })
+      }
+
+      if (sub === 'approve') {
+        const ids = parsePositiveIntArgs(positionals.slice(2))
+        if (!ids) {
+          return emitError(
+            'INVALID_ARGUMENT',
+            'At least one positive integer memory ID is required for `review approve`.',
+            'Usage: magic-memory review approve <id...> [--reason <text>] [--dry-run] [--json]',
+            2,
+          )
+        }
+        if (dryRun) {
+          return await withEngine(effectiveDbPath, cliEnv, engine => {
+            const targets: MemoryRecord[] = []
+            for (const id of ids) {
+              const mem = engine.getMemory(id)
+              if (!mem) {
+                return emitError('NOT_FOUND', `Memory #${id} not found`, 'Verify the memory ID via `magic-memory review list --json`.', 1, cliEnv, effectiveDbPath)
+              }
+              if (mem.status !== 'active') {
+                return emitError('CONFLICT', `Cannot approve non-active memory #${id} (status: ${mem.status})`, 'Restore the memory before approving it.', 1, cliEnv, effectiveDbPath)
+              }
+              targets.push(mem)
+            }
+            emitSuccess(
+              { dryRun: true, action: 'approve', ids, count: targets.length, memories: targets },
+              `[dry-run] Would approve ${targets.length} memory item(s): ${targets.map(m => `#${m.id}`).join(', ')}.`,
+            )
+            return 0
+          }, { readOnlyConfig: true })
+        }
+
+        const rpcRes = await tryCallActiveDaemonRpc(effectiveDbPath, cliEnv, tokenFlag, 'review.approve', {
+          ids,
+          ...(reasonFlag ? { reason: reasonFlag } : {}),
+        })
+        if (rpcRes.proxied) {
+          if (!rpcRes.ok) {
+            return emitError(rpcRes.code, rpcRes.message, rpcRes.hint, 1, cliEnv, effectiveDbPath)
+          }
+          const payload = rpcRes.value as { count: number; memories: MemoryRecord[]; memory?: MemoryRecord }
+          emitSuccess(
+            payload,
+            `Approved ${payload.count} memory item(s): ${payload.memories.map(m => `#${m.id}`).join(', ')}.`,
+          )
+          return 0
+        }
+
+        return await withEngine(effectiveDbPath, cliEnv, engine => {
+          const memories = engine.approveMemories(ids, userActor('approved via CLI'))
+          emitAuditEvent({
+            source: 'cli',
+            action: 'review.approve',
+            objectId: memories.map(m => m.id).join(','),
+            detail: { count: memories.length, reason: reasonFlag ?? null },
+            env: cliEnv,
+            dbPath: engine.storage.path,
+          })
+          emitSuccess(
+            { count: memories.length, memories, ...(memories.length === 1 ? { memory: memories[0] } : {}) },
+            `Approved ${memories.length} memory item(s): ${memories.map(m => `#${m.id}`).join(', ')}.`,
+          )
+          return 0
+        })
+      }
+
+      if (sub === 'demote') {
+        const ids = parsePositiveIntArgs(positionals.slice(2))
+        if (!ids) {
+          return emitError(
+            'INVALID_ARGUMENT',
+            'At least one positive integer memory ID is required for `review demote`.',
+            'Usage: magic-memory review demote <id...> [--reason <text>] [--dry-run] [--json]',
+            2,
+          )
+        }
+        if (dryRun) {
+          return await withEngine(effectiveDbPath, cliEnv, engine => {
+            const targets: MemoryRecord[] = []
+            for (const id of ids) {
+              const mem = engine.getMemory(id)
+              if (!mem) {
+                return emitError('NOT_FOUND', `Memory #${id} not found`, 'Verify the memory ID via `magic-memory review list --json`.', 1, cliEnv, effectiveDbPath)
+              }
+              if (mem.status !== 'active') {
+                return emitError('CONFLICT', `Cannot demote non-active memory #${id} (status: ${mem.status})`, 'Restore the memory before demoting it.', 1, cliEnv, effectiveDbPath)
+              }
+              targets.push(mem)
+            }
+            emitSuccess(
+              { dryRun: true, action: 'demote', ids, count: targets.length, memories: targets },
+              `[dry-run] Would demote ${targets.length} memory item(s) to search-only: ${targets.map(m => `#${m.id}`).join(', ')}.`,
+            )
+            return 0
+          }, { readOnlyConfig: true })
+        }
+
+        const rpcRes = await tryCallActiveDaemonRpc(effectiveDbPath, cliEnv, tokenFlag, 'review.demote', {
+          ids,
+          ...(reasonFlag ? { reason: reasonFlag } : {}),
+        })
+        if (rpcRes.proxied) {
+          if (!rpcRes.ok) {
+            return emitError(rpcRes.code, rpcRes.message, rpcRes.hint, 1, cliEnv, effectiveDbPath)
+          }
+          const payload = rpcRes.value as { count: number; memories: MemoryRecord[]; memory?: MemoryRecord }
+          emitSuccess(
+            payload,
+            `Demoted ${payload.count} memory item(s) to search-only: ${payload.memories.map(m => `#${m.id}`).join(', ')}.`,
+          )
+          return 0
+        }
+
+        return await withEngine(effectiveDbPath, cliEnv, engine => {
+          const memories = engine.demoteMemories(ids, userActor('demoted via CLI'))
+          emitAuditEvent({
+            source: 'cli',
+            action: 'review.demote',
+            objectId: memories.map(m => m.id).join(','),
+            detail: { count: memories.length, reason: reasonFlag ?? null },
+            env: cliEnv,
+            dbPath: engine.storage.path,
+          })
+          emitSuccess(
+            { count: memories.length, memories, ...(memories.length === 1 ? { memory: memories[0] } : {}) },
+            `Demoted ${memories.length} memory item(s) to search-only: ${memories.map(m => `#${m.id}`).join(', ')}.`,
+          )
+          return 0
+        })
+      }
+
+      if (sub === 'reject') {
+        const ids = parsePositiveIntArgs(positionals.slice(2))
+        if (!ids) {
+          return emitError(
+            'INVALID_ARGUMENT',
+            'At least one positive integer memory ID is required for `review reject`.',
+            'Usage: magic-memory review reject <id...> [--reason <text>] [--dry-run] [--json]',
+            2,
+          )
+        }
+        if (dryRun) {
+          return await withEngine(effectiveDbPath, cliEnv, engine => {
+            const targets: MemoryRecord[] = []
+            for (const id of ids) {
+              const mem = engine.getMemory(id)
+              if (!mem) {
+                return emitError('NOT_FOUND', `Memory #${id} not found`, 'Verify the memory ID via `magic-memory review list --json`.', 1, cliEnv, effectiveDbPath)
+              }
+              targets.push(mem)
+            }
+            emitSuccess(
+              { dryRun: true, action: 'reject', ids, reason: reasonFlag ?? null, count: targets.length, memories: targets },
+              `[dry-run] Would reject and suppress ${targets.length} memory item(s): ${targets.map(m => `#${m.id}`).join(', ')}${reasonFlag ? ` (reason: ${reasonFlag})` : ''}.`,
+            )
+            return 0
+          }, { readOnlyConfig: true })
+        }
+
+        const rpcRes = await tryCallActiveDaemonRpc(effectiveDbPath, cliEnv, tokenFlag, 'review.reject', {
+          ids,
+          ...(reasonFlag ? { reason: reasonFlag } : {}),
+        })
+        if (rpcRes.proxied) {
+          if (!rpcRes.ok) {
+            return emitError(rpcRes.code, rpcRes.message, rpcRes.hint, 1, cliEnv, effectiveDbPath)
+          }
+          const payload = rpcRes.value as { count: number; memories: MemoryRecord[]; memory?: MemoryRecord }
+          emitSuccess(
+            { ...payload, reason: reasonFlag ?? null },
+            `Rejected and suppressed ${payload.count} memory item(s): ${payload.memories.map(m => `#${m.id}`).join(', ')}${reasonFlag ? ` (reason: ${reasonFlag})` : ''}.`,
+          )
+          return 0
+        }
+
+        return await withEngine(effectiveDbPath, cliEnv, engine => {
+          const memories = engine.rejectMemories(ids, reasonFlag ?? null, userActor(reasonFlag ?? 'rejected via CLI'))
+          emitAuditEvent({
+            source: 'cli',
+            action: 'review.reject',
+            objectId: memories.map(m => m.id).join(','),
+            detail: { count: memories.length, reason: reasonFlag ?? null },
+            env: cliEnv,
+            dbPath: engine.storage.path,
+          })
+          emitSuccess(
+            { count: memories.length, reason: reasonFlag ?? null, memories, ...(memories.length === 1 ? { memory: memories[0] } : {}) },
+            `Rejected and suppressed ${memories.length} memory item(s): ${memories.map(m => `#${m.id}`).join(', ')}${reasonFlag ? ` (reason: ${reasonFlag})` : ''}.`,
+          )
+          return 0
+        })
+      }
+
+      if (sub === 'proposal') {
+        const action = arg2?.toLowerCase()
+        if (action !== 'accept' && action !== 'dismiss') {
+          return emitError(
+            'INVALID_ARGUMENT',
+            `Invalid proposal action "${String(arg2 ?? '(none)')}". Expected "accept" or "dismiss".`,
+            'Usage: magic-memory review proposal accept|dismiss <id> [--reason <text>] [--dry-run] [--json]',
+            2,
+          )
+        }
+        const id = parsePositiveIntStrict(arg3)
+        if (id === null) {
+          return emitError(
+            'INVALID_ARGUMENT',
+            'Valid positive integer memory ID is required for `review proposal`.',
+            `Usage: magic-memory review proposal ${action} <id> [--reason <text>] [--dry-run] [--json]`,
+            2,
+          )
+        }
+        if (dryRun) {
+          return await withEngine(effectiveDbPath, cliEnv, engine => {
+            const existing = engine.getMemory(id)
+            if (!existing) {
+              return emitError('NOT_FOUND', `Memory #${id} not found`, 'Verify the memory ID via `magic-memory review list --bucket proposals --json`.', 1, cliEnv, effectiveDbPath)
+            }
+            if (!existing.proposalOp) {
+              return emitError('CONFLICT', `Memory #${id} has no pending AI proposal.`, 'Run `magic-memory review list --bucket proposals --json` to view pending proposals.', 1, cliEnv, effectiveDbPath)
+            }
+            emitSuccess(
+              {
+                dryRun: true,
+                action: `proposal.${action}`,
+                id,
+                proposalOp: existing.proposalOp,
+                proposalContent: existing.proposalContent,
+                proposalReason: existing.proposalReason,
+                memory: existing,
+              },
+              `[dry-run] Would ${action} ${existing.proposalOp} proposal on memory #${id}.`,
+            )
+            return 0
+          }, { readOnlyConfig: true })
+        }
+
+        const rpcOp = action === 'accept' ? 'review.acceptProposal' : 'review.dismissProposal'
+        const rpcRes = await tryCallActiveDaemonRpc(effectiveDbPath, cliEnv, tokenFlag, rpcOp, {
+          id,
+          ...(reasonFlag ? { reason: reasonFlag } : {}),
+        })
+        if (rpcRes.proxied) {
+          if (!rpcRes.ok) {
+            return emitError(rpcRes.code, rpcRes.message, rpcRes.hint, 1, cliEnv, effectiveDbPath)
+          }
+          const payload = rpcRes.value as { memory: MemoryRecord }
+          emitSuccess(
+            { action, memory: payload.memory },
+            `${action === 'accept' ? 'Accepted' : 'Dismissed'} proposal on memory #${payload.memory.id}.`,
+          )
+          return 0
+        }
+
+        return await withEngine(effectiveDbPath, cliEnv, engine => {
+          const memory = action === 'accept'
+            ? engine.acceptMemoryProposal(id, userActor('accepted proposal via CLI'))
+            : engine.dismissMemoryProposal(id, userActor('dismissed proposal via CLI'))
+          emitAuditEvent({
+            source: 'cli',
+            action: rpcOp,
+            objectId: memory.id,
+            detail: { action, status: memory.status, approvalState: memory.approvalState },
+            env: cliEnv,
+            dbPath: engine.storage.path,
+          })
+          emitSuccess(
+            { action, memory },
+            `${action === 'accept' ? 'Accepted' : 'Dismissed'} proposal on memory #${memory.id}.`,
+          )
+          return 0
+        })
+      }
+
+      if (sub === 'suppressions') {
+        const action = arg2?.toLowerCase()
+        if (action === 'list') {
+          const limitCheck = parseOptionalPositiveIntFlag(flags, 'limit', 100)
+          if (!limitCheck.ok) {
+            return emitError(
+              'INVALID_ARGUMENT',
+              `Invalid --limit value "${limitCheck.raw}". Expected a positive integer.`,
+              'Example: magic-memory review suppressions list --limit 50 --json',
+              2,
+            )
+          }
+          const limit = limitCheck.value
+          const rpcRes = await tryCallActiveDaemonRpc(effectiveDbPath, cliEnv, tokenFlag, 'review.suppressionsList', {
+            ...(projectFlag ? { projectId: projectFlag } : {}),
+            limit,
+          })
+          if (rpcRes.proxied) {
+            if (!rpcRes.ok) {
+              return emitError(rpcRes.code, rpcRes.message, rpcRes.hint, 1, cliEnv, effectiveDbPath)
+            }
+            const payload = rpcRes.value as { suppressions: RejectionSuppressionRecord[] }
+            emitSuccess(
+              { count: payload.suppressions.length, suppressions: payload.suppressions },
+              formatSuppressionsHuman(payload.suppressions),
+            )
+            return 0
+          }
+
+          return await withEngine(effectiveDbPath, cliEnv, async engine => {
+            let scopedProjectId: string | undefined = projectFlag
+            if (projectFlag && projectFlag !== ALL_PROJECTS_SCOPE) {
+              const resolved = await resolveToolProjectContext(
+                engine,
+                { project_id: projectFlag },
+                { createIfMissing: false },
+              )
+              scopedProjectId = resolved.projectId
+            }
+            const suppressions = engine.listRejectionSuppressions(scopedProjectId, limit)
+            emitSuccess(
+              { count: suppressions.length, suppressions },
+              formatSuppressionsHuman(suppressions),
+            )
+            return 0
+          }, { readOnlyConfig: true })
+        }
+
+        if (action === 'remove') {
+          const id = parsePositiveIntStrict(arg3)
+          if (id === null) {
+            return emitError(
+              'INVALID_ARGUMENT',
+              'Valid positive integer suppression ID is required for `review suppressions remove`.',
+              'Usage: magic-memory review suppressions remove <id> [--dry-run] [--json]',
+              2,
+            )
+          }
+          if (dryRun) {
+            return await withEngine(effectiveDbPath, cliEnv, engine => {
+              const found = engine.listRejectionSuppressions(undefined, 500).find(s => s.id === id)
+              if (!found) {
+                return emitError('NOT_FOUND', `Rejection suppression #${id} not found.`, 'Run `magic-memory review suppressions list --json` to view active suppressions.', 1, cliEnv, effectiveDbPath)
+              }
+              emitSuccess(
+                { dryRun: true, action: 'suppressions.remove', id, suppression: found },
+                `[dry-run] Would remove rejection suppression #${id}.`,
+              )
+              return 0
+            }, { readOnlyConfig: true })
+          }
+
+          const rpcRes = await tryCallActiveDaemonRpc(effectiveDbPath, cliEnv, tokenFlag, 'review.suppressionsRemove', { id })
+          if (rpcRes.proxied) {
+            if (!rpcRes.ok) {
+              return emitError(rpcRes.code, rpcRes.message, rpcRes.hint, 1, cliEnv, effectiveDbPath)
+            }
+            emitSuccess(rpcRes.value, `Removed rejection suppression #${id}.`)
+            return 0
+          }
+
+          return await withEngine(effectiveDbPath, cliEnv, engine => {
+            const removed = engine.removeRejectionSuppression(id)
+            if (!removed) {
+              return emitError('NOT_FOUND', `Rejection suppression #${id} not found.`, 'Run `magic-memory review suppressions list --json` to view active suppressions.', 1, cliEnv, effectiveDbPath)
+            }
+            emitAuditEvent({
+              source: 'cli',
+              action: 'review.suppressionsRemove',
+              objectId: id,
+              env: cliEnv,
+              dbPath: engine.storage.path,
+            })
+            emitSuccess({ removed: true, id }, `Removed rejection suppression #${id}.`)
+            return 0
+          })
+        }
+
         return emitError(
           'INVALID_ARGUMENT',
-          `Unknown memory subcommand: ${String(sub ?? '(none)')}`,
-          'Valid subcommands: list, get, write, archive.',
+          `Invalid suppressions subcommand "${String(arg2 ?? '(none)')}". Expected "list" or "remove".`,
+          'Usage: magic-memory review suppressions list|remove [<id>] [--project <id>|*] [--json]',
           2,
         )
-      })
+      }
+
+      return emitError(
+        'INVALID_ARGUMENT',
+        `Unknown review subcommand: ${String(sub ?? '(none)')}`,
+        'Valid subcommands: list, baseline, approve, demote, reject, proposal, suppressions.',
+        2,
+      )
     }
 
     if (cmd === 'search') {

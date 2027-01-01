@@ -18,9 +18,9 @@ Built on Node.js built-in **`node:sqlite`** (WAL + FTS5 + zero native addons) wi
 
 | Package | Directory | Role |
 | :--- | :--- | :--- |
-| **`@magic-memory/core`** | [`packages/core`](packages/core) | Zero-host-dependency engine: `node:sqlite` WAL **schema v6** (canonical DDL with lossless upgrade from v1-v5, monotonic `db_runtime_meta` `data_revision`/`db_epoch` triggers, `memory_tombstones` anti-resurrection store, `memory_revisions` revision ledger with history/revert/unmerge/conflict resolution), CJK + code BM25/lexical hybrid search, OpenAI-compatible & **Gemini Native Embedding** (`embedContent` / `batchEmbedContents`) with `vector_index_jobs` outbox, fail-open **Gemini Decision 2** (`gemini-decision-2`) semantic gate (`off` / `shadow` / `active`), Calm-Memory `turn_queue`, online `VACUUM INTO` WAL snapshots, official HTTP OpenAI-compatible + local **`agy acp`** (Agent Client Protocol) LLM adapters, **3-task Dreamer** (`housekeep`, `curate`, `audit`), structured error codes, daily rolling JSONL logs & audit trail, and host-agnostic RPC dispatcher. |
-| **`@magic-memory/ui`** | [`packages/ui`](packages/ui) | Shared React 18 **4-tab** dashboard (**Memories**, **Episodes**, **Ops**, **Settings**): memories CRUD & hybrid search, extracted session episodes, unified **Ops** console (3-task Dreamer, Async Turn Queue status/requeue/drain, 24h Decision 2 telemetry, WAL snapshots, Doctor & Markdown/JSON export), and **Settings** (Background LLM with `Host / HTTP`, `AGY ACP`, and `HTTP Only` modes + Deep Audit effort, Automation & Auto-Search, OpenAI-compatible & Gemini Native Embeddings, and Gemini Decision 2 gating) with 3-host Light/Dark CSS tokens (DSH `--dsw-alias-*`, AGY MCP App `--color-*`, Standalone Web UI) and UTF-8 JSON locales (`en`, `zh-CN`). |
-| **`@magic-memory/daemon`** | [`packages/daemon`](packages/daemon) | Unified `magic-memory` CLI + `magic-memoryd` (`127.0.0.1:19456`): Streamable HTTP & Stdio MCP server (`mcp` / `mcp-stdio` + `--print-config`), persistent `HookSocketServer` (Unix socket / Windows Named Pipe fast path for AGY hooks), Bearer-authenticated single-file Web UI, Calm-Memory queue/vector/Dreamer worker, `status`/`doctor`/`logs`/`debug-bundle`, `migrate-dsh-db`, and opt-in macOS LaunchAgent generator. |
+| **`@magic-memory/core`** | [`packages/core`](packages/core) | Zero-host-dependency engine: `node:sqlite` WAL **schema v7** (lossless upgrade from v1-v6 with human approval gate `approval_state`, non-destructive AI change proposals, semantic rejection suppression `human_reject` tombstones, atomic length caps `<= 280` rule / `<= 400` topology, anti-bundling & anti-pollution policy, monotonic `db_runtime_meta` `data_revision`/`db_epoch` triggers, `memory_revisions` revision ledger with history/revert/unmerge/conflict resolution), CJK + code BM25/lexical hybrid search, OpenAI-compatible & **Gemini Native Embedding** (`embedContent` / `batchEmbedContents`) with `vector_index_jobs` outbox, fail-open **Gemini Decision 2** (`gemini-decision-2`) semantic gate (`off` / `shadow` / `active`), Calm-Memory `turn_queue`, online `VACUUM INTO` WAL snapshots, official HTTP OpenAI-compatible + local **`agy acp`** (Agent Client Protocol) LLM adapters, **3-task Dreamer** (`housekeep`, `curate`, `audit`), structured error codes, daily rolling JSONL logs & audit trail, and host-agnostic RPC dispatcher. |
+| **`@magic-memory/ui`** | [`packages/ui`](packages/ui) | Shared React 18 **5-tab** dashboard (**Memories**, **Review**, **Episodes**, **Ops**, **Settings**): memories CRUD & hybrid search with live 280/400 char meters, dedicated **Review** inbox (cross-project AI pending drafts, AI change-proposal diffs, conflicts/stale items, human-rejection suppressions, and live **Baseline Surface** token-budget preview), extracted session episodes, unified **Ops** console (3-task Dreamer, Async Turn Queue status/requeue/drain, 24h Decision 2 telemetry, WAL snapshots, Doctor & Markdown/JSON export), and **Settings** (Background LLM with `Host / HTTP`, `AGY ACP`, and `HTTP Only` modes + Deep Audit effort, Automation & Auto-Search, OpenAI-compatible & Gemini Native Embeddings, and Gemini Decision 2 gating) with 3-host Light/Dark CSS tokens (DSH `--dsw-alias-*`, AGY MCP App `--color-*`, Standalone Web UI) and UTF-8 JSON locales (`en`, `zh-CN`). |
+| **`@magic-memory/daemon`** | [`packages/daemon`](packages/daemon) | Unified `magic-memory` CLI + `magic-memoryd` (`127.0.0.1:19456`): human `review` CLI suite (`list`/`baseline`/`approve`/`demote`/`reject`/`proposal`/`suppressions`), Streamable HTTP & Stdio MCP server (`mcp` / `mcp-stdio` + `--print-config`), persistent `HookSocketServer` (Unix socket / Windows Named Pipe fast path for AGY hooks), Bearer-authenticated single-file Web UI, Calm-Memory queue/vector/Dreamer worker, `status`/`doctor`/`logs`/`debug-bundle`, `migrate-dsh-db`, and opt-in macOS LaunchAgent generator. |
 | **`dsh-magic-memory`** | [`packages/plugin-dsh`](packages/plugin-dsh) | Backward-compatible npm-publishable DSH plugin (`>=0.2.0-rc.1`, aligned with `0.2.2-rc.5` and compatible with `0.2.3-alpha.*`; retains package name `dsh-magic-memory` for DSH compatibility). Bundles `@magic-memory/core` and `@magic-memory/ui` into standalone `dist/index.js` and `dist/client.js` (zero `workspace:*` runtime deps; `require('react')`-only client bundle). |
 | **`@magic-memory/plugin-agy`** | [`packages/plugin-agy`](packages/plugin-agy) | Native Antigravity plugin (`plugin.json`, root `hooks.json`, `mcp_config.json`, `rules/AGENTS.md`, `skills/memory-ops/SKILL.md`): fail-open `SessionStart`/`PreInvocation`/`Stop` hooks (`hook-agy-fast` native C/Go client + Node fallback, O(1) incremental transcript scanning, compaction `CHECKPOINT` re-anchor), MCP server (`ctx_memory`, `ctx_search`, `ctx_status`, `ctx_extract`, `ctx_dream`, `tail_logs`), and single-file native **MCP App** (`aux_pane` + `global`). |
 
@@ -28,7 +28,9 @@ Built on Node.js built-in **`node:sqlite`** (WAL + FTS5 + zero native addons) wi
 
 ## Core Guarantees
 
-- **Shared Local Truth (Schema v6)**: Project identity uses `git:<root_sha>` (worktree-safe) or `dir:<path_hash>` stored in `~/.magic-memory/memory.db` (**schema v6**, lossless migration from v1-v5) with `source_harness` provenance (`dsh` / `agy` / `pi` / `mcp` / `cli`), trigger-maintained `data_revision` / `db_epoch`, `memory_tombstones` anti-resurrection, atomic `memory_revisions` history/rollback & conflict linkage, and SQLite PID-checked leases so concurrent processes never conflict.
+- **Shared Local Truth & Human Approval Gate (Schema v7)**: Project identity uses `git:<root_sha>` (worktree-safe) or `dir:<path_hash>` stored in `~/.magic-memory/memory.db` (**schema v7**, lossless migration from v1-v6 backfilling existing active rows as `approved`) with `source_harness` provenance (`dsh` / `agy` / `pi` / `mcp` / `cli`), trigger-maintained `data_revision` / `db_epoch`, atomic `memory_revisions` history/rollback & conflict linkage, and SQLite PID-checked leases.
+  - **Layered Baseline Gate**: Only human-approved (`approval_state = 'approved'`) and non-`stale`/non-`conflict` memories enter `<magic-memory-baseline>`. AI writes start `pending` (search-only `[unconfirmed]` drafts), human-only `approve`/`demote`/`reject`/`proposal` controls exist strictly in the **Review** tab and CLI (never exposed to autonomous AI MCP tools), Dreamer/Extractor cannot silently overwrite `approved` items (they submit non-destructive proposals instead), and human rejections record `human_reject` tombstones with lexical + vector semantic anti-resurrection.
+  - **Atomic Quality & Anti-Pollution Policy**: Hard length caps (`<= 280` chars for `USER_PROFILE`/`PROJECT_RULES`/`CONSTRAINTS`/`NAMING`; `<= 400` chars for `ARCHITECTURE`/`CONFIG_VALUES`; 60-200 chars ideal), zero `(1)(2)(3)` multi-topic bundling, and strict exclusion of secrets, personal aesthetic preferences, prompt styles/templates, LoRA/.safetensors ratios, ephemeral batch-run scorecards/logs, and retired/removed component tombstones.
 - **KV-Cache Stability**: Static system prompt guidance + deterministic Step 1 Baseline + steady-state Defer (zero prefix mutation) + Post-Compaction Re-Anchor + tail-only Auto-Search recall hints (default `ctx_search` sources: `["memory", "episode"]`; pass `["session"]` on demand for raw highlights).
 - **Hybrid Semantic Retrieval & Gemini Decision 2 Gate**: Works offline out-of-the-box with CJK + code lexical/BM25 ranking, scales up with optional **OpenAI-compatible** or **Gemini Native** (`gemini-embedding-2`) embeddings via the `vector_index_jobs` outbox, and optionally adds the fail-open **Gemini Decision 2** (`gemini-decision-2`) semantic gate (`off` / `shadow` / `active`) for Auto-Search reranking, `ctx_memory` write/conflict checks, and Extractor/Dreamer pre-gating.
 - **3-Task Dreamer & Calm-Memory Reliability**:
@@ -56,8 +58,15 @@ node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" status --json
 node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" logs --lines 50 --json
 node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" debug-bundle --out /tmp/mm-debug.zip --json
 
-# Operate memories directly via CLI
+# Operate memories and human review workflow directly via CLI
 node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" memory write --cwd . --category PROJECT_RULES --content "Use strict TS" --dry-run --json
+node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" memory list --cwd . --approval pending --json
+node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" review list --bucket all --json
+node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" review baseline --cwd . --json
+node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" review approve 12 --dry-run --json
+node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" review reject 15 --reason "personal aesthetic preference" --json
+node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" review proposal accept 12 --json
+node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" review suppressions list --json
 node packages/daemon/dist/cli.mjs --profile "$TMP_DIR" search "strict TS" --cwd . --json
 
 # Generate ready-to-paste MCP client configuration
@@ -70,8 +79,8 @@ Structured daily JSONL logs are written to `<profile>/logs/app.jsonl.YYYY-MM-DD`
 
 `magic-memory mcp` (Stdio) and `http://127.0.0.1:19456/mcp` (Streamable HTTP) expose annotated tools (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) and server `instructions`:
 
-- **Reads**: `ctx_search`, `ctx_bootstrap`, `ctx_status` (with `runDoctor: true`), `tail_logs`, `ctx_memory(action="get"|"list"|"history")`
-- **Mutations & Safety**: `ctx_memory(action="write"|"update"|"archive"|"restore"|"merge"|"revert")`, `ctx_extract`, `ctx_dream` -- all accept `dry_run: true` for preview; destructive bulk archive (>=5 items) and wildcard cross-project `ctx_dream` require explicit `confirm: true`.
+- **Reads**: `ctx_search`, `ctx_bootstrap`, `ctx_status` (with `runDoctor: true`, includes `pendingReviewCount` & `proposalCount`), `tail_logs`, `ctx_memory(action="get"|"list"|"history")` (with `approval_state` filter on `list`)
+- **Mutations & Safety**: `ctx_memory(action="write"|"update"|"archive"|"restore"|"merge"|"revert")`, `ctx_extract`, `ctx_dream` -- all accept `dry_run: true` for preview; destructive bulk archive (>=5 items) and wildcard cross-project `ctx_dream` require explicit `confirm: true`. AI MCP writes start `pending` and never expose human-only `approve`/`demote`/`reject`/`proposal` self-approval actions.
 
 **AGY (`~/.gemini/config/mcp_config.json`) / Claude Code (`.mcp.json`)**:
 
@@ -115,7 +124,7 @@ pnpm run pack:check
 ### Migrating an Existing DSH Database & Installing Locally
 
 ```bash
-# 1. Preview or apply lossless migration to shared schema v6 (~/.dsh/magic-memory/memory.db -> ~/.magic-memory/memory.db)
+# 1. Preview or apply lossless migration to shared schema v7 (~/.dsh/magic-memory/memory.db -> ~/.magic-memory/memory.db)
 pnpm run migrate:dsh-db -- --dry-run
 pnpm run migrate:dsh-db
 

@@ -191,7 +191,7 @@ describe('Universal Lifecycle HTTP Route, Claude Hook Client, and Route-A MCP Pr
       content: 'Always run pure 7-bit ASCII checks before committing code.',
       importance: 90,
       scope: 'project',
-      sourceKind: 'agent',
+      sourceKind: 'user',
       sourceHarness: 'cli',
     })
     engine.writeMemory({
@@ -549,7 +549,7 @@ describe('Universal Lifecycle HTTP Route, Claude Hook Client, and Route-A MCP Pr
       content: 'Use Vitest isolated temp profiles for all Claude hook tests.',
       importance: 92,
       scope: 'project',
-      sourceKind: 'agent',
+      sourceKind: 'user',
       sourceHarness: 'cli',
     })
     engine.writeMemory({

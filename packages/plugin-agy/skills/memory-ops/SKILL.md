@@ -1,6 +1,6 @@
 ---
 name: memory-ops
-description: Operational runbook for Magic Memory in Antigravity (AGY) -- inspecting SQLite v6 memory health and revision history, searching cross-agent history, forcing Calm-Memory turn-queue extraction, running 3-task Dreamer maintenance, configuring HTTP/ACP/Embedding/Decision 2 routes, and managing WAL snapshots.
+description: Operational runbook for Magic Memory in Antigravity (AGY) -- inspecting SQLite v7 memory health, human approval gate, AI change proposals, and revision history, searching cross-agent history, forcing Calm-Memory turn-queue extraction, running 3-task Dreamer maintenance, configuring HTTP/ACP/Embedding/Decision 2 routes, and managing WAL snapshots.
 ---
 
 # Magic Memory Operations (`memory-ops`)
@@ -9,14 +9,15 @@ Use this skill when the user asks to audit, repair, verify, snapshot, restore, c
 
 ## 1. Visual Dashboard & Quick Status
 
-- Call `open_magic_memory` (with optional `cwd`, `project_id`, `session_id`, `tab`, or `view`) to open the native 4-tab MCP App dashboard in the side pane (`aux_pane`) or global sidebar:
-  - **Memories**: Browse, hybrid-search, create, edit, pin, archive, restore, inspect revision history (`memory_revisions`) with rollback/unmerge, and resolve flagged conflicts for project and global profile memories.
+- Call `open_magic_memory` (with optional `cwd`, `project_id`, `session_id`, `tab`, or `view`) to open the native 5-tab MCP App dashboard in the side pane (`aux_pane`) or global sidebar:
+  - **Memories**: Browse, hybrid-search, create, edit (with live 280/400 char policy meters), pin, archive, restore, inspect approval badges (`approved` / `pending` / `demoted`), view revision history (`memory_revisions`) with rollback/unmerge, and resolve flagged conflicts for project and global profile memories.
+  - **Review**: Dedicated human approval inbox & **Baseline Surface** preview -- review cross-project AI `pending` drafts (approve / demote to search-only / reject with semantic suppression), compare and accept/dismiss non-destructive AI change proposals (`update` / `archive`), resolve conflicts/stale items, manage `human_reject` suppressions, and inspect exact `<user-profile>` + `<project-memory>` baseline token budgets.
   - **Episodes**: Inspect extracted cross-session episodes and trigger **Extract Current Session** when an active session is attached.
   - **Ops**: Monitor KV-cache defer summary, **Dreamer Maintenance** (`housekeep`, `curate`, `audit`), **Async Turn Queue** status/actions, **Decision 2 Telemetry (24h)**, **WAL Snapshots**, and **Storage, Diagnostics & Export** (**Run Doctor**, **Export Markdown**, **Export JSON**).
   - **Settings**: Configure **Background LLM** (`Host / HTTP`, `AGY ACP`, `HTTP Only`, plus Deep Audit model & effort), **Automation & Auto-Search**, **Embedding Model** (`Off (Offline FTS5)`, `OpenAI-Compatible API`, `Gemini Native`), and **Decision Model (Gemini Decision 2)** (`Off`, `Shadow`, `Active`).
 - Call `ctx_status` (runs Doctor by default; pass `runDoctor: false` to skip) to inspect:
-  - Active shared SQLite database path (`~/.magic-memory/memory.db`, overridable via `MAGIC_MEMORY_DB` or `~/.magic-memory/config.json#dbPath`), WAL mode, and schema version (`v6`, with trigger-maintained `data_revision`/`db_epoch`, `memory_tombstones`, and atomic `memory_revisions` ledger).
-  - Memory counts across the 5 project categories (`PROJECT_RULES`, `ARCHITECTURE`, `CONSTRAINTS`, `CONFIG_VALUES`, `NAMING`), global `USER_PROFILE`, archived memories, and extracted `session_episodes`.
+  - Active shared SQLite database path (`~/.magic-memory/memory.db`, overridable via `MAGIC_MEMORY_DB` or `~/.magic-memory/config.json#dbPath`), WAL mode, and schema version (`v7`, with human approval gate `approval_state`, AI change proposals, semantic `human_reject` suppression tombstones, trigger-maintained `data_revision`/`db_epoch`, and atomic `memory_revisions` ledger).
+  - Memory counts across the 5 project categories (`PROJECT_RULES`, `ARCHITECTURE`, `CONSTRAINTS`, `CONFIG_VALUES`, `NAMING`), global `USER_PROFILE`, archived memories, `pendingReviewCount` / `proposalCount`, and extracted `session_episodes`.
   - Calm-Memory turn queue counters (`pending`, `claimed`, `processed`, `failed`).
   - FTS5 index consistency and active/stale SQLite lease cleanup.
 
@@ -28,13 +29,13 @@ Use this skill when the user asks to audit, repair, verify, snapshot, restore, c
   - Optional filters: `categories`, `from`, `to`, `limit` (default `10`), `min_score` (default `0.34`; pass `0` to disable floor), `include_visible: true` (to include memories already in the baseline), and `all_projects: true` (or `project_id: "*"`) for cross-project search.
   - Retrieval combines offline CJK + code BM25/lexical scoring with optional remote vector embeddings (OpenAI-compatible or Gemini Native) and optional fail-open **Gemini Decision 2** (`gemini-decision-2`) semantic gating/reranking.
 - **Write / Maintain (`ctx_memory`)**:
-  - `write`: Store a durable fact (`category`, `content`, `importance`, `scope: "project" | "global"`, `pinned`, `backingFiles`). Writes pass through hard secret rejection (never bypassable), ephemeral noise and near-duplicate guards, and (when active) the Gemini Decision 2 write/conflict gate (`force: true` overrides soft noise/duplicate checks only).
-  - `update`: Revise `content`, `category`, `importance`, or `pinned` of an existing memory by `id`.
-  - `merge`: Consolidate duplicate/overlapping memories (`id` or `targetId`, `source_ids` or `sourceIds`, `content` or `mergedContent`) within the same category.
-  - `archive` / `restore`: Retire obsolete memories (single `id` or batch `ids` up to 50, with optional `reason`) or restore archived entries.
-  - `get` / `list`: Inspect exact records (filterable by `scope`, `status`, `category`, `limit`).
+  - `write`: Store an atomic durable fact (`category`, `content`, `importance`, `scope: "project" | "global"`, `pinned`, `backingFiles`). Keep facts atomic (60-200 chars ideal; hard caps `<= 280` chars for `USER_PROFILE`/`PROJECT_RULES`/`CONSTRAINTS`/`NAMING`, `<= 400` chars for `ARCHITECTURE`/`CONFIG_VALUES`; never bundle `(1)(2)(3)` topics). Writes pass through hard secret rejection, anti-bundling/anti-pollution policy, semantic `human_reject` suppression checks (all unbypassable), near-duplicate guards, and (when active) the Gemini Decision 2 write/conflict gate (`force: true` overrides soft noise/duplicate checks only). AI writes start as `approvalState: "pending"` (search-only `[unconfirmed]` drafts) until human-approved via the **Review** tab or `magic-memory review approve`.
+  - `update`: Revise `content`, `category`, `importance`, or `pinned` of an existing memory by `id` (editing an `approved` memory's content or category resets it to `pending` for human re-review).
+  - `merge`: Consolidate duplicate/overlapping memories (`id` or `targetId`, `source_ids` or `sourceIds`, `content` or `mergedContent`) within the same category (must respect 280/400 char caps).
+  - `archive` / `restore`: Retire obsolete memories (single `id` or batch `ids` up to 50, with optional `reason`; `>= 5` ids requires `confirm: true`) or restore archived entries.
+  - `get` / `list`: Inspect exact records (filterable by `scope`, `status`, `approval_state`, `category`, `limit`).
   - `history` / `revert`: Inspect the `memory_revisions` timeline (`id`, optional `limit`) with actor attribution and roll back a memory (`id`, `revision_id`, optional `revert_target: "before" | "after"`).
-- **Safety Rule**: Never write credentials, API keys, tokens, or passwords into `ctx_memory`. Secret patterns are rejected before any database write or external Decision API call.
+- **Safety & Anti-Pollution Rule**: Never write credentials, API keys, tokens, passwords, personal aesthetic preferences, prompt styles/templates, LoRA/.safetensors creative ratios, ephemeral batch-run scorecards/logs, or retired/removed component tombstones into `ctx_memory`. Human-only review actions (`approve` / `demote` / `reject` / `proposal accept|dismiss` / `suppressions`) are intentionally CLI/UI-only (`magic-memory review ... --json` or **Review** tab) and are never exposed on MCP.
 
 ## 3. Forcing Turn-Queue Extraction (`ctx_extract`)
 
@@ -46,8 +47,8 @@ Use this skill when the user asks to audit, repair, verify, snapshot, restore, c
 
 - Call `ctx_dream` (optionally passing a single `task`, and `all_projects: true` or `project_id: "*"` to cover all registered projects plus global `USER_PROFILE`):
   - `housekeep` (pure SQL, 0 LLM calls): Ages episodes (`active` -> `cooling` at 30d -> `historic` at 90d), prunes 30d+ `session_highlights` (+ FTS), cleans 14d+ processed `turn_queue` rows (preserving `failed` rows in the dead-letter queue for inspection/requeue), and sweeps stale leases.
-  - `curate` (routine LLM task): Runs `housekeep` first, tracks per-category watermarks across all 5 project categories and global `USER_PROFILE`, processes large categories in 50-item chunks, and merges/updates redundancies under claim-safety guardrails (never auto-archives `PROJECT_RULES` or `pinned` memories; refuses >50% shrink without consolidation).
-  - `audit` (deep per-memory review): Uses a dedicated audit model or higher reasoning effort (`low` / `medium` / `high` / `xhigh`; auto-upgrades effort-suffixed `agy-acp` models when unset) to review active memories item-by-item against the cross-category project catalog, recent episodes, and sibling project names, updating `verification_state` (`verified` / `stale` / `conflict`) and `last_verified_at`.
+  - `curate` (routine LLM task): Runs `housekeep` first, tracks per-category watermarks across all 5 project categories and global `USER_PROFILE`, processes large categories in 50-item chunks, and merges/updates redundancies under claim-safety guardrails (respecting 280/400 char caps; never silently overwrites or archives `approved`, `PROJECT_RULES`, or `pinned` memories -- submits non-destructive change proposals for `approved` items instead).
+  - `audit` (deep per-memory review): Uses a dedicated audit model or higher reasoning effort (`low` / `medium` / `high` / `xhigh`; auto-upgrades effort-suffixed `agy-acp` models when unset) to review active memories item-by-item against the cross-category project catalog, recent episodes, and sibling project names, updating `verification_state` (`verified` / `stale` / `conflict`), `last_verified_at`, and emitting non-destructive `update`/`archive` proposals when an `approved` memory needs revision.
 - In the **Ops** tab, use **Run** on any single task card, **Run All Tasks** for the selected project, or **Audit All Projects** for a full cross-project audit.
 
 ## 5. Configuring Background LLM, Embeddings & Gemini Decision 2
@@ -64,7 +65,7 @@ Use this skill when the user asks to audit, repair, verify, snapshot, restore, c
 ## 6. WAL Snapshots & Rollback
 
 - Before bulk curation, audit, or manual migrations, create an online WAL snapshot (`VACUUM INTO` + `PRAGMA integrity_check`) from the **Ops** tab (**Create Snapshot**) or via CLI (`magic-memory snapshot create`).
-- To roll back, click **Restore** -> **Confirm Restore** in the **Ops** tab (or run `magic-memory snapshot restore <filename>`). Restore acquires the exclusive `maintenance:restore` lease, validates snapshot integrity and the schema version fence (`<= v6`), automatically saves a `pre_restore` safety backup first, atomically swaps the SQLite file, cleans `-wal`/`-shm`, reopens the database, and bumps `db_epoch`. Because the SQLite database is shared, restoring a snapshot rolls back all projects together.
+- To roll back, click **Restore** -> **Confirm Restore** in the **Ops** tab (or run `magic-memory snapshot restore <filename>`). Restore acquires the exclusive `maintenance:restore` lease, validates snapshot integrity and the schema version fence (`<= v7`), automatically saves a `pre_restore` safety backup first, atomically swaps the SQLite file, cleans `-wal`/`-shm`, reopens the database, and bumps `db_epoch`. Because the SQLite database is shared, restoring a snapshot rolls back all projects together.
 
 ## 7. Cross-Repo & Cross-Harness Project Identity
 

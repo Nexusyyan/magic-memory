@@ -107,7 +107,19 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     }
     expect(byName.has('ctx_note')).toBe(false)
 
+    // Verify ctx_memory exposes approval_state on list and NEVER exposes human-only review actions
+    const ctxMemTool = byName.get('ctx_memory')
+    expect(ctxMemTool?.description).toContain('280')
+    expect(ctxMemTool?.description).toContain('400')
+    const ctxMemProps = (ctxMemTool?.inputSchema as { properties?: Record<string, { enum?: string[] }> })?.properties
+    expect(ctxMemProps?.['approval_state']?.enum).toEqual(['pending', 'approved', 'demoted'])
+    for (const forbidden of ['approve', 'demote', 'reject', 'acceptProposal', 'dismissProposal']) {
+      expect(ctxMemProps?.['action']?.enum ?? []).not.toContain(forbidden)
+    }
+
     const openTool = byName.get('open_magic_memory') as Record<string, unknown>
+    const openProps = (openTool['inputSchema'] as { properties?: Record<string, { enum?: string[] }> })?.properties
+    expect(openProps?.['tab']?.enum).toContain('review')
     expect(openTool['_meta']).toEqual({
       ui: { resourceUri: MAGIC_MEMORY_APP_URI },
       'com.google.antigravity/ui': {
@@ -546,7 +558,7 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     const m3 = handle.engine.writeMemory({
       projectId: projB.projectId,
       category: 'CONFIG_VALUES',
-      content: 'Stale CI workflow run ID in project B.',
+      content: 'Outdated staging endpoint URL in project B.',
       importance: 45,
     }).memory
 
@@ -1391,6 +1403,28 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     })
     expect((rpcOverview.structuredContent as { ok: boolean }).ok).toBe(true)
     expect(receivedRpcCalls).toHaveLength(1)
+
+    // Review read RPCs stay local; review mutations proxy through single-writer daemon
+    const rpcReviewList = await client.callTool({
+      name: 'magic_memory_rpc',
+      arguments: { op: 'review.list', payload: { bucket: 'pending' } },
+    })
+    expect((rpcReviewList.structuredContent as { ok: boolean }).ok).toBe(true)
+    expect(receivedRpcCalls).toHaveLength(1)
+
+    const rpcReviewApprove = await client.callTool({
+      name: 'magic_memory_rpc',
+      arguments: { op: 'review.approve', payload: { ids: [writtenId] } },
+    })
+    expect((rpcReviewApprove.structuredContent as { ok: boolean }).ok).toBe(true)
+    expect(receivedRpcCalls).toContainEqual({ op: 'review.approve', defaultHarness: 'agy' })
+
+    const rpcBaseline = await client.callTool({
+      name: 'magic_memory_rpc',
+      arguments: { op: 'review.baselinePreview', payload: { cwd: dir } },
+    })
+    expect((rpcBaseline.structuredContent as { ok: boolean }).ok).toBe(true)
+    expect(receivedRpcCalls).toHaveLength(2)
 
     // 3. Once daemon goes offline, writes warn cleanly and fall back smoothly to local engine
     await closeMockDaemon()

@@ -5,6 +5,7 @@
  */
 
 import {
+  CTX_MEMORY_TOOL_DESCRIPTION,
   DEFAULT_SEARCH_MIN_SCORE,
   DREAM_TASK_NAMES,
   MEMORY_CATEGORIES,
@@ -114,16 +115,7 @@ export function registerMemoryMcpTools(
     'ctx_memory',
     {
       title: 'Manage Magic Memory',
-      description: [
-        'Manage durable cross-session project memories and global user profile.',
-        'Actions: write, update, archive (single id or batch ids), restore, merge, get, list, history, revert.',
-        'Categories: PROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, NAMING, USER_PROFILE.',
-        'Proactively call update, archive, or merge whenever code changes invalidate an existing [#id] memory or you spot stale, duplicate, cross-project, or ephemeral entries.',
-        'Use history and revert to inspect revision lineage and roll back unintended edits.',
-        'Pass dry_run: true to preview any mutation without modifying SQLite. Bulk archive (>=5 ids) requires confirm: true.',
-        'Store only durable, high-signal facts (never secrets or temporary debug output).',
-        'Writes pass through duplicate/noise/secret/conflict gates automatically (pass force=true to override soft quality/duplicate checks).',
-      ].join(' '),
+      description: CTX_MEMORY_TOOL_DESCRIPTION,
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -145,6 +137,9 @@ export function registerMemoryMcpTools(
         mergedContent: z.string().optional(),
         scope: z.enum(['project', 'global', 'all']).optional(),
         status: z.enum(['active', 'archived', 'superseded', 'all']).optional(),
+        approval_state: z.enum(['pending', 'approved', 'demoted']).optional().describe(
+          'Optional approval state filter for action="list" (pending, approved, demoted).',
+        ),
         importance: z.number().min(1).max(100).optional().describe(
           'Priority score on a 1..100 scale (NOT 1..10). Defaults to 60-84 by category; >=70 enters session baseline for PROJECT_RULES/CONSTRAINTS, >=82 for ARCHITECTURE.',
         ),
