@@ -5,6 +5,8 @@
  */
 
 import type {
+  ApprovalState,
+  BaselinePreviewResponse,
   ConflictResolutionAction,
   DecisionTelemetrySummary,
   DoctorCheckResult,
@@ -22,7 +24,10 @@ import type {
   MemoryVerificationFilter,
   ProjectRecord,
   QueueProcessResult,
+  RejectionSuppressionRecord,
   ResolveConflictResult,
+  ReviewBucket,
+  ReviewQueueResponse,
   SearchSource,
   SessionEpisodeRecord,
   SettingsGetResponse,
@@ -287,6 +292,7 @@ export class MagicMemoryApi {
       status?: MemoryStatus | 'all'
       category?: MemoryCategory
       verificationState?: MemoryVerificationFilter
+      approvalState?: ApprovalState
       limit?: number
     },
     signal?: AbortSignal,
@@ -350,6 +356,78 @@ export class MagicMemoryApi {
     signal?: AbortSignal,
   ) {
     return this.invoke<ResolveConflictResult>('memories.resolveConflict', params, signal)
+  }
+
+  listReviewQueue(
+    params: { projectId?: string; bucket?: ReviewBucket; limit?: number } = {},
+    signal?: AbortSignal,
+  ) {
+    return this.invoke<ReviewQueueResponse>('review.list', params, signal)
+  }
+
+  previewBaseline(
+    params: { projectId?: string; cwd?: string } = {},
+    signal?: AbortSignal,
+  ) {
+    return this.invoke<BaselinePreviewResponse>('review.baselinePreview', params, signal)
+  }
+
+  approveMemories(
+    params: {
+      id?: number
+      ids?: readonly number[]
+      sessionId?: string
+      content?: string
+      category?: MemoryCategory
+      importance?: number
+      pinned?: boolean
+      reason?: string
+    },
+    signal?: AbortSignal,
+  ) {
+    return this.invoke<{ memories: MemoryRecord[]; count: number; memory?: MemoryRecord }>('review.approve', params, signal)
+  }
+
+  demoteMemories(
+    params: { id?: number; ids?: readonly number[]; sessionId?: string; reason?: string },
+    signal?: AbortSignal,
+  ) {
+    return this.invoke<{ memories: MemoryRecord[]; count: number; memory?: MemoryRecord }>('review.demote', params, signal)
+  }
+
+  rejectMemories(
+    params: { id?: number; ids?: readonly number[]; sessionId?: string; reason?: string },
+    signal?: AbortSignal,
+  ) {
+    return this.invoke<{ memories: MemoryRecord[]; count: number; memory?: MemoryRecord }>('review.reject', params, signal)
+  }
+
+  acceptProposal(
+    params: { id: number; sessionId?: string; reason?: string },
+    signal?: AbortSignal,
+  ) {
+    return this.invoke<{ memory: MemoryRecord }>('review.acceptProposal', params, signal)
+  }
+
+  dismissProposal(
+    params: { id: number; sessionId?: string; reason?: string },
+    signal?: AbortSignal,
+  ) {
+    return this.invoke<{ memory: MemoryRecord }>('review.dismissProposal', params, signal)
+  }
+
+  listSuppressions(
+    params: { projectId?: string; limit?: number } = {},
+    signal?: AbortSignal,
+  ) {
+    return this.invoke<{ suppressions: RejectionSuppressionRecord[] }>('review.suppressionsList', params, signal)
+  }
+
+  removeSuppression(
+    params: { id: number },
+    signal?: AbortSignal,
+  ) {
+    return this.invoke<{ removed: boolean; id: number }>('review.suppressionsRemove', params, signal)
   }
 
   listEpisodes(params: { projectId?: string; limit?: number }, signal?: AbortSignal) {

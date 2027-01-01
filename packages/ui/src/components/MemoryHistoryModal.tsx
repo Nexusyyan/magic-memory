@@ -8,6 +8,7 @@ import type { MagicMemoryApi } from '../api.js'
 import type { TranslateFn } from '../locales.js'
 import {
   AlertTriangleIcon,
+  ApprovalBadge,
   ArrowRightIcon,
   CategoryDot,
   CloseIcon,
@@ -411,6 +412,9 @@ export function MemoryHistoryModal({
                   <span className={getStatusBadgeClass(history.memory.status)}>
                     {getStatusLabel(t, history.memory.status)}
                   </span>
+                  {history.memory.approvalState && (
+                    <ApprovalBadge state={history.memory.approvalState} t={t} />
+                  )}
                   <span className="dmm-badge dmm-badge-mono">
                     {t('history.versionCount', { count: history.revisions.length })}
                   </span>

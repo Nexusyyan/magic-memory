@@ -32,3 +32,4 @@ export {
 export { MAGIC_MEMORY_CSS, ensureMagicMemoryStyles } from './styles.js'
 
 export { MagicMemoryIcon, MemoryPanel, type MemoryPanelProps, type PanelTabKey } from './components/MemoryPanel.js'
+export { ReviewTab, type ReviewTabProps } from './components/ReviewTab.js'

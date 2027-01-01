@@ -3,6 +3,8 @@ import {
   GLOBAL_PROJECT_ID,
   MEMORY_CATEGORIES,
   PROJECT_MEMORY_CATEGORIES,
+  getMemoryMaxCharsForCategory,
+  type ApprovalState,
   type ConflictResolutionAction,
   type MemoryCategory,
   type MemoryRecord,
@@ -15,7 +17,9 @@ import type { TranslateFn } from '../locales.js'
 import { MemoryHistoryModal } from './MemoryHistoryModal.js'
 import {
   AlertTriangleIcon,
+  ApprovalBadge,
   CategoryDot,
+  CharCapMeter,
   CheckMiniIcon,
   CloseIcon,
   HarnessBadge,
@@ -76,6 +80,7 @@ export function MemoriesTab({
   const [scope, setScope] = useState<'all' | 'project' | 'global'>('all')
   const [status, setStatus] = useState<MemoryStatus>('active')
   const [category, setCategory] = useState<MemoryCategory | 'ALL'>('ALL')
+  const [approvalFilter, setApprovalFilter] = useState<ApprovalState | 'all'>('all')
   const [needsReviewOnly, setNeedsReviewOnly] = useState(false)
   const [query, setQuery] = useState('')
   const [searchScope, setSearchScope] = useState<SearchScopeMode>('project')
@@ -90,7 +95,7 @@ export function MemoriesTab({
   const editorWasOpenRef = useRef(false)
 
   const isGlobalProject = projectId === GLOBAL_PROJECT_ID
-  const hasActiveFilter = scope !== 'all' || status !== 'active' || category !== 'ALL' || needsReviewOnly
+  const hasActiveFilter = scope !== 'all' || status !== 'active' || category !== 'ALL' || approvalFilter !== 'all' || needsReviewOnly
   const canQuery = projectId.length > 0
 
   useEffect(() => { setSearchResult(null) }, [projectId])
@@ -101,10 +106,11 @@ export function MemoriesTab({
       scope,
       status,
       category: category === 'ALL' ? undefined : category,
+      approvalState: approvalFilter === 'all' ? undefined : approvalFilter,
       verificationState: needsReviewOnly ? 'needs_review' : undefined,
       limit: 200,
     }, signal),
-    [api, projectId, scope, status, category, needsReviewOnly, refreshToken],
+    [api, projectId, scope, status, category, approvalFilter, needsReviewOnly, refreshToken],
     { enabled: canQuery, onError },
   )
   const memories = listData?.memories ?? []
@@ -152,6 +158,7 @@ export function MemoriesTab({
     setScope('all')
     setStatus('active')
     setCategory('ALL')
+    setApprovalFilter('all')
     setNeedsReviewOnly(false)
   }
 
@@ -238,9 +245,11 @@ export function MemoriesTab({
     e.preventDefault()
     const text = editor?.content.trim()
     if (!editor || !text) return
+    const targetCategory = editor.scope === 'global' ? 'USER_PROFILE' : editor.category
+    const maxChars = getMemoryMaxCharsForCategory(targetCategory)
+    if (text.length > maxChars) return
     setSaving(true)
     try {
-      const targetCategory = editor.scope === 'global' ? 'USER_PROFILE' : editor.category
       const targetProjectId = editor.projectId || projectId
       if (editor.mode === 'create') {
         const res = await api.createMemory({
@@ -389,6 +398,19 @@ export function MemoriesTab({
                 if (next !== 'active') setNeedsReviewOnly(false)
               }}
             />
+            <select
+              name="approvalFilter"
+              className="dmm-select dmm-select-compact"
+              aria-label={t('memories.approvalFilter')}
+              data-testid="memories-approval-filter"
+              value={approvalFilter}
+              onChange={e => setApprovalFilter(e.target.value as ApprovalState | 'all')}
+            >
+              <option value="all">{t('memories.approvalAll')}</option>
+              <option value="approved">{t('approval.approved')}</option>
+              <option value="pending">{t('approval.pending')}</option>
+              <option value="demoted">{t('approval.demoted')}</option>
+            </select>
             <button
               type="button"
               className="dmm-review-toggle"
@@ -445,6 +467,7 @@ export function MemoriesTab({
                       )}
                       <HarnessBadge harness={hit.sourceHarness} t={t} />
                       {hit.projectName && <span className="dmm-badge">{hit.projectName}</span>}
+                      {hit.approvalState && <ApprovalBadge state={hit.approvalState} t={t} />}
                       {hit.verificationState && renderVerificationStatus(hit.verificationState, t)}
                     </div>
                     <div className="dmm-row" style={{ gap: 6 }}>
@@ -530,6 +553,7 @@ export function MemoriesTab({
                     </span>
                     <span className="dmm-id-tag">#{mem.id}</span>
                     <HarnessBadge harness={mem.sourceHarness} t={t} />
+                    {mem.approvalState && <ApprovalBadge state={mem.approvalState} t={t} testId={`memory-approval-${mem.id}`} />}
                     {mem.pinned && <span className="dmm-badge dmm-badge-accent">{t('memories.pinnedBadge')}</span>}
                     {mem.supersededById !== null && (
                       <span className="dmm-badge dmm-badge-warn">
@@ -679,80 +703,95 @@ export function MemoriesTab({
         />
       )}
 
-      {editor && (
-        <div
-          className="dmm-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={editor.mode === 'create' ? t('modal.createTitle') : t('modal.editTitle', { id: editor.id })}
-          onClick={e => { if (e.target === e.currentTarget) setEditor(null) }}
-        >
-          <form className="dmm-modal" onSubmit={e => void handleSave(e)}>
-            <div className="dmm-row-between">
-              <span className="dmm-modal-title">
-                {editor.mode === 'create' ? t('modal.createTitle') : t('modal.editTitle', { id: editor.id })}
-              </span>
-              <button type="button" className="dmm-btn dmm-btn-ghost" onClick={() => setEditor(null)} aria-label={t('common.close')}>
-                <CloseIcon size={14} />
-              </button>
-            </div>
-
-            <div className="dmm-field-row">
-              {editor.mode === 'create' && (
-                <div className="dmm-field">
-                  <span className="dmm-label">{t('modal.scope')}</span>
-                  <Segmented
-                    ariaLabel={t('modal.scope')}
-                    value={editor.scope}
-                    options={modalScopeOptions}
-                    onChange={opt => setEditor({ ...editor, scope: opt, category: opt === 'global' ? 'USER_PROFILE' : 'PROJECT_RULES' })}
-                  />
-                </div>
-              )}
-              {editor.scope !== 'global' && (
-                <div className="dmm-field">
-                  <label className="dmm-label" htmlFor="dmm-category">{t('modal.category')}</label>
-                  <select id="dmm-category" name="category" className="dmm-select" value={editor.category} onChange={e => setEditor({ ...editor, category: e.target.value as MemoryCategory })}>
-                    {PROJECT_MEMORY_CATEGORIES.map(cat => <option key={cat} value={cat}>{getCategoryLabel(t, cat)}</option>)}
-                  </select>
-                </div>
-              )}
-            </div>
-
-            <div className="dmm-field">
+      {editor && (() => {
+        const effectiveCat = editor.scope === 'global' ? 'USER_PROFILE' : editor.category
+        const maxChars = getMemoryMaxCharsForCategory(effectiveCat)
+        const trimmedLen = editor.content.trim().length
+        const isOverCap = trimmedLen > maxChars
+        return (
+          <div
+            className="dmm-modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={editor.mode === 'create' ? t('modal.createTitle') : t('modal.editTitle', { id: editor.id })}
+            onClick={e => { if (e.target === e.currentTarget) setEditor(null) }}
+          >
+            <form className="dmm-modal" onSubmit={e => void handleSave(e)}>
               <div className="dmm-row-between">
-                <label className="dmm-label" htmlFor="dmm-importance">{t('modal.importance')}</label>
-                <span className="dmm-badge dmm-badge-mono">{editor.importance}</span>
+                <span className="dmm-modal-title">
+                  {editor.mode === 'create' ? t('modal.createTitle') : t('modal.editTitle', { id: editor.id })}
+                </span>
+                <button type="button" className="dmm-btn dmm-btn-ghost" onClick={() => setEditor(null)} aria-label={t('common.close')}>
+                  <CloseIcon size={14} />
+                </button>
               </div>
-              <input id="dmm-importance" className="dmm-range" type="range" min={1} max={100} value={editor.importance} onChange={e => setEditor({ ...editor, importance: Number(e.target.value) })} />
-            </div>
 
-            <label className="dmm-checkbox">
-              <input type="checkbox" checked={editor.pinned} onChange={e => setEditor({ ...editor, pinned: e.target.checked })} />
-              <span>{t('modal.pinLabel')}</span>
-            </label>
+              <div className="dmm-field-row">
+                {editor.mode === 'create' && (
+                  <div className="dmm-field">
+                    <span className="dmm-label">{t('modal.scope')}</span>
+                    <Segmented
+                      ariaLabel={t('modal.scope')}
+                      value={editor.scope}
+                      options={modalScopeOptions}
+                      onChange={opt => setEditor({ ...editor, scope: opt, category: opt === 'global' ? 'USER_PROFILE' : 'PROJECT_RULES' })}
+                    />
+                  </div>
+                )}
+                {editor.scope !== 'global' && (
+                  <div className="dmm-field">
+                    <label className="dmm-label" htmlFor="dmm-category">{t('modal.category')}</label>
+                    <select id="dmm-category" name="category" className="dmm-select" value={editor.category} onChange={e => setEditor({ ...editor, category: e.target.value as MemoryCategory })}>
+                      {PROJECT_MEMORY_CATEGORIES.map(cat => <option key={cat} value={cat}>{getCategoryLabel(t, cat)}</option>)}
+                    </select>
+                  </div>
+                )}
+              </div>
 
-            <div className="dmm-field">
-              <label className="dmm-label" htmlFor="dmm-content">{t('modal.content')}</label>
-              <textarea
-                ref={contentRef}
-                id="dmm-content"
-                className="dmm-textarea"
-                rows={4}
-                required
-                placeholder={t('modal.contentPlaceholder')}
-                value={editor.content}
-                onChange={e => setEditor({ ...editor, content: e.target.value })}
-              />
-            </div>
+              <div className="dmm-field">
+                <div className="dmm-row-between">
+                  <label className="dmm-label" htmlFor="dmm-importance">{t('modal.importance')}</label>
+                  <span className="dmm-badge dmm-badge-mono">{editor.importance}</span>
+                </div>
+                <input id="dmm-importance" className="dmm-range" type="range" min={1} max={100} value={editor.importance} onChange={e => setEditor({ ...editor, importance: Number(e.target.value) })} />
+              </div>
 
-            <div className="dmm-row" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="dmm-btn" onClick={() => setEditor(null)}>{t('modal.cancel')}</button>
-              <button type="submit" className="dmm-btn dmm-btn-primary" disabled={saving || !editor.content.trim()}>{t('modal.save')}</button>
-            </div>
-          </form>
-        </div>
-      )}
+              <label className="dmm-checkbox">
+                <input type="checkbox" checked={editor.pinned} onChange={e => setEditor({ ...editor, pinned: e.target.checked })} />
+                <span>{t('modal.pinLabel')}</span>
+              </label>
+
+              <div className="dmm-field">
+                <div className="dmm-row-between">
+                  <label className="dmm-label" htmlFor="dmm-content">{t('modal.content')}</label>
+                  <CharCapMeter length={trimmedLen} maxChars={maxChars} t={t} testId="memory-editor-char-meter" />
+                </div>
+                <textarea
+                  ref={contentRef}
+                  id="dmm-content"
+                  className="dmm-textarea"
+                  rows={4}
+                  required
+                  data-over={isOverCap || undefined}
+                  placeholder={t('modal.contentPlaceholder')}
+                  value={editor.content}
+                  onChange={e => setEditor({ ...editor, content: e.target.value })}
+                />
+                {isOverCap && (
+                  <span className="dmm-error-text" role="alert" data-testid="memory-editor-over-cap">
+                    {t('meter.charsOver', { max: maxChars, over: trimmedLen - maxChars })}
+                  </span>
+                )}
+              </div>
+
+              <div className="dmm-row" style={{ justifyContent: 'flex-end' }}>
+                <button type="button" className="dmm-btn" onClick={() => setEditor(null)}>{t('modal.cancel')}</button>
+                <button type="submit" className="dmm-btn dmm-btn-primary" disabled={saving || trimmedLen === 0 || isOverCap}>{t('modal.save')}</button>
+              </div>
+            </form>
+          </div>
+        )
+      })()}
     </div>
   )
 }

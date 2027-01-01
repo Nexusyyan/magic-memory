@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import type {
+  ApprovalState,
   DecisionTelemetryStage,
   DreamFailureClass,
   DreamTaskName,
@@ -23,6 +24,9 @@ export const CATEGORY_COLORS: Record<MemoryCategory, string> = {
 
 const VERIFY_KEYS: Readonly<Record<string, MagicMemoryLocaleKey>> = {
   verified: 'verify.verified', stale: 'verify.stale', conflict: 'verify.conflict', unverified: 'verify.unverified',
+}
+const APPROVAL_KEYS: Readonly<Record<string, MagicMemoryLocaleKey>> = {
+  approved: 'approval.approved', pending: 'approval.pending', demoted: 'approval.demoted',
 }
 const SOURCE_KEYS: Readonly<Record<string, MagicMemoryLocaleKey>> = {
   user: 'source.user', manual: 'source.user', extractor: 'source.extractor', auto_extracted: 'source.extractor',
@@ -105,10 +109,17 @@ const REVISION_OP_KEYS: Readonly<Record<string, MagicMemoryLocaleKey>> = {
   revert: 'rev.op.revert',
   unmerge: 'rev.op.unmerge',
   resolve_conflict: 'rev.op.resolve_conflict',
+  approve: 'rev.op.approve',
+  demote: 'rev.op.demote',
+  reject: 'rev.op.reject',
+  propose: 'rev.op.propose',
+  accept_proposal: 'rev.op.accept_proposal',
+  dismiss_proposal: 'rev.op.dismiss_proposal',
 }
 
 export const getCategoryLabel = (t: TranslateFn, category: MemoryCategory): string => t(`cat.${category}` as MagicMemoryLocaleKey)
 export const getVerificationLabel = (t: TranslateFn, state: string): string => (VERIFY_KEYS[state] ? t(VERIFY_KEYS[state]) : state)
+export const getApprovalStateLabel = (t: TranslateFn, state: ApprovalState | string): string => (APPROVAL_KEYS[state] ? t(APPROVAL_KEYS[state]) : state)
 export const getSourceKindLabel = (t: TranslateFn, kind: string): string => (SOURCE_KEYS[kind] ? t(SOURCE_KEYS[kind]) : kind)
 export const getHarnessLabel = (t: TranslateFn, h: HarnessId | string): string => {
   const key = Object.prototype.hasOwnProperty.call(HARNESS_KEYS, h) ? HARNESS_KEYS[h] : undefined
@@ -132,8 +143,13 @@ export const getDecisionStageLabel = (t: TranslateFn, stage: DecisionTelemetrySt
 export const getRevisionOpLabel = (t: TranslateFn, op: MemoryRevisionOp | string): string => (REVISION_OP_KEYS[op] ? t(REVISION_OP_KEYS[op]) : op)
 
 export function getRevisionOpBadgeClass(op: MemoryRevisionOp | string): string {
-  if (op === 'create' || op === 'restore' || op === 'resolve_conflict') return 'dmm-badge dmm-badge-ok'
-  if (op === 'archive' || op === 'revert') return 'dmm-badge dmm-badge-warn'
+  if (op === 'create' || op === 'restore' || op === 'resolve_conflict' || op === 'approve' || op === 'accept_proposal') {
+    return 'dmm-badge dmm-badge-ok'
+  }
+  if (op === 'reject') return 'dmm-badge dmm-badge-danger'
+  if (op === 'archive' || op === 'revert' || op === 'demote' || op === 'dismiss_proposal') {
+    return 'dmm-badge dmm-badge-warn'
+  }
   return 'dmm-badge dmm-badge-accent'
 }
 
@@ -315,6 +331,49 @@ export function HarnessBadge({ harness, t }: { harness?: HarnessId | string | nu
   if (!harness) return null
   const label = getHarnessLabel(t, harness)
   return <span className="dmm-harness-badge" data-harness={harness} title={t('harness.sourceTitle', { label })}>{label}</span>
+}
+
+export function ApprovalBadge({
+  state,
+  t,
+  testId,
+}: {
+  state?: ApprovalState | null
+  t: TranslateFn
+  testId?: string
+}) {
+  if (!state) return null
+  return (
+    <span className="dmm-approval-badge" data-approval={state} data-testid={testId}>
+      {getApprovalStateLabel(t, state)}
+    </span>
+  )
+}
+
+export function CharCapMeter({
+  length,
+  maxChars,
+  t,
+  testId,
+}: {
+  length: number
+  maxChars: number
+  t: TranslateFn
+  testId?: string
+}) {
+  const warnThreshold = Math.floor(maxChars * 0.85)
+  const state = length > maxChars ? 'over' : length >= warnThreshold ? 'warn' : 'ok'
+  return (
+    <span
+      className="dmm-char-meter"
+      data-state={state}
+      data-testid={testId}
+      aria-label={t('meter.ariaLabel', { used: length, max: maxChars })}
+      title={t('meter.charsCapHint', { max: maxChars })}
+    >
+      {t('meter.charsCount', { used: length, max: maxChars })}
+    </span>
+  )
 }
 
 export const CategoryDot = ({ category }: { category: MemoryCategory }) => (

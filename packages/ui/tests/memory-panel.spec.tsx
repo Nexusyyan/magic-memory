@@ -76,6 +76,13 @@ function createMockBackend() {
       retrievalCount: 3,
       pinned: true,
       supersededById: null,
+      approvalState: 'approved',
+      approvedAt: Date.now() - 10000,
+      approvedBy: 'user',
+      proposalOp: null,
+      proposalContent: null,
+      proposalReason: null,
+      proposalAt: null,
       createdAt: Date.now() - 10000,
       updatedAt: Date.now() - 10000,
     },
@@ -200,6 +207,8 @@ function createMockBackend() {
     activeMemoryCount: memories.filter(m => m.status === 'active' && m.scope === 'project').length,
     archivedMemoryCount: memories.filter(m => m.status === 'archived').length,
     globalProfileCount: memories.filter(m => m.scope === 'global' && m.status === 'active').length,
+    pendingReviewCount: 0,
+    proposalCount: 0,
     episodeCount: episodes.length,
     embeddingProvider: settings.embedding.provider,
     embeddedMemoryCount: 0,
@@ -272,6 +281,13 @@ function createMockBackend() {
           retrievalCount: 0,
           pinned: Boolean(payload['pinned']),
           supersededById: null,
+          approvalState: 'approved',
+          approvedAt: Date.now(),
+          approvedBy: 'user',
+          proposalOp: null,
+          proposalContent: null,
+          proposalReason: null,
+          proposalAt: null,
           createdAt: Date.now(),
           updatedAt: Date.now(),
         }
@@ -491,8 +507,8 @@ describe('@magic-memory/ui - MemoryPanel 4-Tab Flow, Transports & Multi-Host The
       }),
     )
 
-    // Verify 4 tabs and headerActions injection
-    expect(screen.getAllByRole('tab')).toHaveLength(4)
+    // Verify 5 tabs and headerActions injection
+    expect(screen.getAllByRole('tab')).toHaveLength(5)
     expect(screen.getByTestId('injected-action')).toBeTruthy()
 
     // Tab 1: Memories loads existing memory with AGY harness badge, uses native <select>, creates new memory
@@ -2406,8 +2422,11 @@ describe('@magic-memory/ui - MemoryPanel 4-Tab Flow, Transports & Multi-Host The
     const archChip = screen.getByRole('button', { name: 'Architecture' })
     expect(archChip.getAttribute('aria-pressed')).toBe('false')
 
-    // Keyboard ArrowRight switches to Episodes, ArrowLeft back to Memories, End jumps to Settings
+    // Keyboard ArrowRight switches to Review -> Episodes, End jumps to Settings
     fireEvent.keyDown(memTab, { key: 'ArrowRight' })
+    const reviewTabBtn = screen.getByRole('tab', { name: /Review/i })
+    expect(reviewTabBtn.getAttribute('aria-selected')).toBe('true')
+    fireEvent.keyDown(reviewTabBtn, { key: 'ArrowRight' })
     expect(screen.getByRole('tab', { name: /Episodes/i }).getAttribute('aria-selected')).toBe('true')
     fireEvent.keyDown(screen.getByRole('tab', { name: /Episodes/i }), { key: 'End' })
     await waitFor(() => expect(screen.getByTestId('magic-memory-settings')).toBeTruthy())

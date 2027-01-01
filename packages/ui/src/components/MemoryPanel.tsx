@@ -6,10 +6,11 @@ import { ensureMagicMemoryStyles } from '../styles.js'
 import { EpisodesTab } from './EpisodesTab.js'
 import { MemoriesTab } from './MemoriesTab.js'
 import { OpsTab } from './OpsTab.js'
+import { ReviewTab } from './ReviewTab.js'
 import { SettingsTab } from './SettingsTab.js'
 import { CloseIcon, RefreshIcon, SettingsIcon, SvgIcon } from './ui-helpers.js'
 
-export type PanelTabKey = 'memories' | 'episodes' | 'ops' | 'settings'
+export type PanelTabKey = 'memories' | 'review' | 'episodes' | 'ops' | 'settings'
 
 export interface MemoryPanelProps {
   api: MagicMemoryApi
@@ -44,8 +45,18 @@ const TABS: readonly {
   readonly labelKey: MagicMemoryLocaleKey
   readonly icon?: React.ReactNode
   readonly count?: (ov: MagicMemoryOverview) => number | undefined
+  readonly attention?: (ov: MagicMemoryOverview) => boolean
 }[] = [
   { key: 'memories', labelKey: 'nav.memories', count: ov => ov.activeMemoryCount + ov.globalProfileCount },
+  {
+    key: 'review',
+    labelKey: 'nav.review',
+    count: ov => {
+      const n = ov.pendingReviewCount ?? 0
+      return n > 0 ? n : undefined
+    },
+    attention: ov => (ov.pendingReviewCount ?? 0) > 0,
+  },
   { key: 'episodes', labelKey: 'nav.episodes', count: ov => ov.episodeCount },
   {
     key: 'ops',
@@ -244,6 +255,7 @@ export function MemoryPanel({
       <nav className="dmm-tabs" role="tablist" aria-label={t('nav.ariaLabel')}>
         {TABS.map((tab, idx) => {
           const badge = overview && tab.count ? tab.count(overview) : undefined
+          const isAttention = Boolean(overview && tab.attention && tab.attention(overview))
           const selected = activeTab === tab.key
           return (
             <button
@@ -261,7 +273,15 @@ export function MemoryPanel({
             >
               {tab.icon}
               <span>{t(tab.labelKey)}</span>
-              {badge !== undefined && <span className="dmm-tab-count">{badge}</span>}
+              {badge !== undefined && (
+                <span
+                  className="dmm-tab-count"
+                  data-attention={isAttention || undefined}
+                  data-testid={tab.key === 'review' ? 'review-tab-badge' : undefined}
+                >
+                  {badge}
+                </span>
+              )}
             </button>
           )
         })}
@@ -295,6 +315,8 @@ export function MemoryPanel({
           <div className="dmm-empty"><p className="dmm-empty-desc">{t('header.loading')}</p></div>
         ) : activeTab === 'memories' ? (
           <MemoriesTab {...shared} sessionId={sessionId} />
+        ) : activeTab === 'review' ? (
+          <ReviewTab {...shared} projects={projects} sessionId={sessionId} />
         ) : activeTab === 'episodes' ? (
           <EpisodesTab {...shared} sessionId={sessionId} />
         ) : activeTab === 'settings' ? (
