@@ -330,6 +330,7 @@ export function MemoryPanel({
         <MemoriesTab
           {...shared}
           sessionId={sessionId}
+          overview={overview}
           hideInlineCreateButton={variant === 'page'}
           openCreateRequested={pendingOpenCreate}
           onOpenCreateHandled={handleOpenCreateHandled}

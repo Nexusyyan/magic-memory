@@ -164,7 +164,9 @@ interface ActiveMcpSession {
 }
 
 interface ActiveSseClient {
+  readonly write: (chunk: string) => boolean
   readonly close: () => void
+  lastSentRevision: number
 }
 
 export function resolveDaemonTokenPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -541,6 +543,10 @@ export class DaemonServer {
   private lastHookSocketError: string | null = null
   private sessionReaperTimer: ReturnType<typeof setInterval> | null = null
   private warmupTimer: ReturnType<typeof setTimeout> | null = null
+  private sseExternalCheckTimer: ReturnType<typeof setInterval> | null = null
+  private sseHeartbeatTimer: ReturnType<typeof setInterval> | null = null
+  private sseCommitUnsubscribe: (() => void) | null = null
+  private sseLastKnownRevision = 0
 
   constructor(options: DaemonServerOptions) {
     this.engine = options.engine
@@ -737,6 +743,7 @@ export class DaemonServer {
       this.sessionReaperTimer = null
     }
 
+    this.stopSseHub()
     for (const client of Array.from(this.sseClients)) {
       try { client.close() } catch { /* ignore */ }
     }
@@ -1165,6 +1172,69 @@ export class DaemonServer {
     }
   }
 
+  private startSseHub(): void {
+    if (this.sseCommitUnsubscribe || this.sseExternalCheckTimer || this.sseHeartbeatTimer) return
+    this.sseLastKnownRevision = readCurrentDataRevision(this.engine)
+
+    const storageWithBus = this.engine.storage as unknown as {
+      onCommit?: (listener: () => void) => () => void
+    }
+    if (typeof storageWithBus.onCommit === 'function') {
+      this.sseCommitUnsubscribe = storageWithBus.onCommit(() => {
+        this.broadcastSseRevisionIfChanged()
+      })
+    }
+
+    // Single shared fallback watcher for external-process writes (e.g. direct CLI writes)
+    // instead of spawning an independent timer per SSE client.
+    this.sseExternalCheckTimer = setInterval(() => {
+      this.broadcastSseRevisionIfChanged()
+    }, this.ssePollIntervalMs)
+    this.sseExternalCheckTimer.unref?.()
+
+    this.sseHeartbeatTimer = setInterval(() => {
+      if (this.sseClients.size === 0) return
+      const frame = `: heartbeat ${Date.now()}\n\n`
+      for (const client of Array.from(this.sseClients)) {
+        client.write(frame)
+      }
+    }, this.sseHeartbeatIntervalMs)
+    this.sseHeartbeatTimer.unref?.()
+  }
+
+  private stopSseHub(): void {
+    if (this.sseCommitUnsubscribe) {
+      try { this.sseCommitUnsubscribe() } catch { /* ignore */ }
+      this.sseCommitUnsubscribe = null
+    }
+    if (this.sseExternalCheckTimer) {
+      clearInterval(this.sseExternalCheckTimer)
+      this.sseExternalCheckTimer = null
+    }
+    if (this.sseHeartbeatTimer) {
+      clearInterval(this.sseHeartbeatTimer)
+      this.sseHeartbeatTimer = null
+    }
+  }
+
+  private broadcastSseRevisionIfChanged(): void {
+    if (this.sseClients.size === 0) return
+    if (this.engine.storage.isClosed()) {
+      for (const client of Array.from(this.sseClients)) client.close()
+      return
+    }
+    const nextRevision = readCurrentDataRevision(this.engine)
+    if (nextRevision === this.sseLastKnownRevision) return
+    this.sseLastKnownRevision = nextRevision
+    const frame = `event: change\ndata: ${JSON.stringify({ type: 'change', revision: nextRevision, ts: Date.now() })}\n\n`
+    for (const client of Array.from(this.sseClients)) {
+      if (client.lastSentRevision !== nextRevision) {
+        client.lastSentRevision = nextRevision
+        client.write(frame)
+      }
+    }
+  }
+
   private handleSseEventsRequest(req: IncomingMessage, res: ServerResponse): void {
     if (this.sseClients.size >= this.maxSseConnections) {
       sendApiError(
@@ -1186,9 +1256,7 @@ export class DaemonServer {
     res.flushHeaders?.()
 
     let closed = false
-    let lastRevision = readCurrentDataRevision(this.engine)
-    let pollTimer: ReturnType<typeof setInterval> | null = null
-    let heartbeatTimer: ReturnType<typeof setInterval> | null = null
+    const initialRevision = readCurrentDataRevision(this.engine)
 
     const safeWrite = (chunk: string): boolean => {
       if (closed || res.writableEnded || res.destroyed) return false
@@ -1204,53 +1272,34 @@ export class DaemonServer {
     const cleanup = () => {
       if (closed) return
       closed = true
-      if (pollTimer) {
-        clearInterval(pollTimer)
-        pollTimer = null
-      }
-      if (heartbeatTimer) {
-        clearInterval(heartbeatTimer)
-        heartbeatTimer = null
-      }
       req.off('close', cleanup)
       res.off('close', cleanup)
       res.off('error', cleanup)
       this.sseClients.delete(client)
+      if (this.sseClients.size === 0) {
+        this.stopSseHub()
+      }
       if (!res.writableEnded && !res.destroyed) {
         try { res.end() } catch { /* ignore */ }
       }
     }
 
-    const client: ActiveSseClient = { close: cleanup }
+    const client: ActiveSseClient = {
+      write: safeWrite,
+      close: cleanup,
+      lastSentRevision: initialRevision,
+    }
     this.sseClients.add(client)
 
     req.once('close', cleanup)
     res.once('close', cleanup)
     res.once('error', cleanup)
 
-    if (!safeWrite(`data: ${JSON.stringify({ type: 'connected', revision: lastRevision, ts: Date.now() })}\n\n`)) {
+    if (!safeWrite(`data: ${JSON.stringify({ type: 'connected', revision: initialRevision, ts: Date.now() })}\n\n`)) {
       return
     }
 
-    pollTimer = setInterval(() => {
-      if (closed) return
-      if (this.engine.storage.isClosed()) {
-        cleanup()
-        return
-      }
-      const nextRevision = readCurrentDataRevision(this.engine)
-      if (nextRevision !== lastRevision) {
-        lastRevision = nextRevision
-        safeWrite(`event: change\ndata: ${JSON.stringify({ type: 'change', revision: nextRevision, ts: Date.now() })}\n\n`)
-      }
-    }, this.ssePollIntervalMs)
-    pollTimer.unref?.()
-
-    heartbeatTimer = setInterval(() => {
-      if (closed) return
-      safeWrite(`: heartbeat ${Date.now()}\n\n`)
-    }, this.sseHeartbeatIntervalMs)
-    heartbeatTimer.unref?.()
+    this.startSseHub()
   }
 
   private async handleMcpRequest(req: IncomingMessage, res: ServerResponse, method: string, url: URL): Promise<void> {

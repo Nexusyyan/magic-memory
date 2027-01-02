@@ -6,6 +6,7 @@ import {
   getMemoryMaxCharsForCategory,
   type ApprovalState,
   type ConflictResolutionAction,
+  type MagicMemoryOverview,
   type MemoryCategory,
   type MemoryRecord,
   type MemoryScope,
@@ -38,6 +39,7 @@ export interface MemoriesTabProps {
   api: MagicMemoryApi
   projectId: string
   sessionId?: string
+  overview?: MagicMemoryOverview | null
   t: TranslateFn
   refreshToken: number
   onMutated: () => void
@@ -82,6 +84,7 @@ export function MemoriesTab({
   api,
   projectId,
   sessionId,
+  overview,
   t,
   refreshToken,
   onMutated,
@@ -130,22 +133,35 @@ export function MemoriesTab({
   )
   const memories = listData?.memories ?? []
 
-  const { data: reviewListData } = useAsyncData(
-    signal => api.listMemories({
+  // Derive needs_review badge directly from overview counters or the primary active list
+  // without issuing a duplicate `listMemories(..., limit: 200)` RPC on every render/refresh.
+  const canDeriveReviewFromPrimary =
+    scope === 'all' && status === 'active' && category === 'ALL' && approvalFilter === 'all'
+  const lastDerivedReviewRef = useRef<{ projectId: string; count: number; hasConflict: boolean }>({
+    projectId,
+    count: 0,
+    hasConflict: false,
+  })
+  if (lastDerivedReviewRef.current.projectId !== projectId) {
+    lastDerivedReviewRef.current = { projectId, count: 0, hasConflict: false }
+  }
+  if (canDeriveReviewFromPrimary && listData) {
+    const derivedItems = memories.filter(
+      m => m.status === 'active' && (m.verificationState === 'conflict' || m.verificationState === 'stale'),
+    )
+    lastDerivedReviewRef.current = {
       projectId,
-      scope: 'all',
-      status: 'active',
-      verificationState: 'needs_review',
-      limit: 200,
-    }, signal),
-    [api, projectId, refreshToken],
-    { enabled: canQuery },
-  )
-  const reviewItems = (reviewListData?.memories ?? []).filter(
-    m => m.status === 'active' && (m.verificationState === 'conflict' || m.verificationState === 'stale'),
-  )
-  const needsReviewCount = reviewItems.length
-  const hasConflictReview = reviewItems.some(m => m.verificationState === 'conflict')
+      count: derivedItems.length,
+      hasConflict: derivedItems.some(m => m.verificationState === 'conflict'),
+    }
+  }
+  const hasOverviewReviewCounts = typeof overview?.needsReviewCount === 'number'
+  const needsReviewCount = hasOverviewReviewCounts
+    ? overview.needsReviewCount!
+    : lastDerivedReviewRef.current.count
+  const hasConflictReview = hasOverviewReviewCounts
+    ? (overview.conflictReviewCount ?? 0) > 0
+    : lastDerivedReviewRef.current.hasConflict
 
   useEffect(() => {
     const isOpen = editor !== null

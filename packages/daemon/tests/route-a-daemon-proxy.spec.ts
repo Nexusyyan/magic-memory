@@ -341,7 +341,8 @@ describe('Route A Single-Writer Daemon Proxy, Worker Health, SSE, HookSocket Tim
       port: 0,
       tokenPath: join(dir, 'daemon.token'),
       defaultCwd: dir,
-      ssePollIntervalMs: 80,
+      // Long fallback poll interval proves in-process writes broadcast immediately via storage.onCommit
+      ssePollIntervalMs: 30_000,
       sseHeartbeatIntervalMs: 5_000,
       maxSseConnections: 2,
     })
@@ -844,9 +845,11 @@ describe('Route A Single-Writer Daemon Proxy, Worker Health, SSE, HookSocket Tim
     expect(archivedMems).toHaveLength(2)
     expect(archivedMems.some(m => m.content === 'Historical archived rule from legacy DSH database.')).toBe(true)
 
-    // FTS5 count MUST match active count exactly (zero archived rows indexed, zero doctor warnings)
-    const ftsRow = verifyEngine.storage.db.prepare('SELECT COUNT(*) AS cnt FROM memory_fts').get() as { cnt: number }
-    expect(ftsRow.cnt).toBe(2)
+    // Retired memory_fts table stays absent in schema v8 and doctor passes cleanly with zero warnings
+    const ftsTable = verifyEngine.storage.db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'memory_fts'")
+      .get()
+    expect(ftsTable).toBeUndefined()
     const doctor = verifyEngine.runDoctor()
     expect(doctor.ok).toBe(true)
     expect(doctor.ftsConsistent).toBe(true)

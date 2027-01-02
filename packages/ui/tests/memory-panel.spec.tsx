@@ -1164,11 +1164,12 @@ describe('@magic-memory/ui - MemoryPanel 4-Tab Flow, Transports & Multi-Host The
 
     render(React.createElement(MemoryPanel, { api: new MagicMemoryApi(transport), variant: 'page' }))
 
-    // Needs Review toggle displays count badge = 1 and filters down to conflict memory #10
+    // Needs Review toggle displays count badge = 1 (derived from primary list without a duplicate memories.list RPC!)
     await waitFor(() => {
       expect(screen.getByTestId('needs-review-count').textContent).toBe('1')
       expect(screen.getByTestId('memory-conflict-bar-10')).toBeTruthy()
     })
+    expect(calls.filter(c => c.op === 'memories.list')).toHaveLength(1)
     fireEvent.click(screen.getByTestId('needs-review-toggle'))
     await waitFor(() => {
       expect(calls.some(c => c.op === 'memories.list' && c.payload['verificationState'] === 'needs_review')).toBe(true)
