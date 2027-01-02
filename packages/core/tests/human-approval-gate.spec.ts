@@ -202,16 +202,16 @@ afterEach(() => {
   }
 })
 
-describe('Schema v6 -> v7 migration and backfill', () => {
-  it('migrates v6 to v7 atomically, backfills active memories as approved/migration, and enforces SchemaFenceError on v8', () => {
-    const dir = makeTempDir('mm-v6-v7-')
+describe('Schema v6 -> v8 migration and backfill', () => {
+  it('migrates v6 to v8 atomically, backfills active memories as approved/migration, and enforces SchemaFenceError on v9', () => {
+    const dir = makeTempDir('mm-v6-v8-')
     const dbPath = join(dir, 'memory.db')
     createPopulatedV6Db(dbPath)
 
     const engine = trackEngine(new MemoryEngine({ dbPath }))
-    expect(LATEST_SUPPORTED_VERSION).toBe(7)
-    expect(engine.storage.schemaVersion).toBe(7)
-    expect(engine.storage.getCurrentSchemaVersion()).toBe(7)
+    expect(LATEST_SUPPORTED_VERSION).toBe(8)
+    expect(engine.storage.schemaVersion).toBe(8)
+    expect(engine.storage.getCurrentSchemaVersion()).toBe(8)
 
     const indexes = engine.storage.db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
@@ -244,8 +244,8 @@ describe('Schema v6 -> v7 migration and backfill', () => {
     expect(tombstones).toHaveLength(1)
     expect(tombstones[0]!.rejectionKind).toBe('archive')
 
-    // Future v8 schema fence check
-    engine.storage.db.prepare('UPDATE schema_meta SET version = 8 WHERE singleton = 1').run()
+    // Future v9 schema fence check
+    engine.storage.db.prepare('UPDATE schema_meta SET version = 9 WHERE singleton = 1').run()
     engine.dispose()
     expect(() => new MemoryEngine({ dbPath })).toThrow(SchemaFenceError)
   })

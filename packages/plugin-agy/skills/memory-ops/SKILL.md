@@ -1,6 +1,6 @@
 ---
 name: memory-ops
-description: Operational runbook for Magic Memory in Antigravity (AGY) -- inspecting SQLite v7 memory health, human approval gate, AI change proposals, and revision history, searching cross-agent history, forcing Calm-Memory turn-queue extraction, running 3-task Dreamer maintenance, configuring HTTP/ACP/Embedding/Decision 2 routes, and managing WAL snapshots.
+description: Operational runbook for Magic Memory in Antigravity (AGY) -- inspecting SQLite v8 memory health, human approval gate, AI change proposals, and revision history, searching cross-agent history, forcing Calm-Memory turn-queue extraction, running 3-task Dreamer maintenance, configuring HTTP/ACP/Embedding/Decision 2 routes, and managing WAL snapshots.
 ---
 
 # Magic Memory Operations (`memory-ops`)
@@ -16,7 +16,7 @@ Use this skill when the user asks to audit, repair, verify, snapshot, restore, c
   - **Ops**: Monitor KV-cache defer summary, **Dreamer Maintenance** (`housekeep`, `curate`, `audit`), **Async Turn Queue** status/actions, **Decision 2 Telemetry (24h)**, **WAL Snapshots**, and **Storage, Diagnostics & Export** (**Run Doctor**, **Export Markdown**, **Export JSON**).
   - **Settings**: Configure **Background LLM** (`Host / HTTP`, `AGY ACP`, `HTTP Only`, plus Deep Audit model & effort), **Automation & Auto-Search**, **Embedding Model** (`Off (Offline FTS5)`, `OpenAI-Compatible API`, `Gemini Native`), and **Decision Model (Gemini Decision 2)** (`Off`, `Shadow`, `Active`).
 - Call `ctx_status` (runs Doctor by default; pass `runDoctor: false` to skip) to inspect:
-  - Active shared SQLite database path (`~/.magic-memory/memory.db`, overridable via `MAGIC_MEMORY_DB` or `~/.magic-memory/config.json#dbPath`), WAL mode, and schema version (`v7`, with human approval gate `approval_state`, AI change proposals, semantic `human_reject` suppression tombstones, trigger-maintained `data_revision`/`db_epoch`, and atomic `memory_revisions` ledger).
+  - Active shared SQLite database path (`~/.magic-memory/memory.db`, overridable via `MAGIC_MEMORY_DB` or `~/.magic-memory/config.json#dbPath`), WAL mode, and schema version (`v8`, with human approval gate `approval_state`, AI change proposals, semantic `human_reject` suppression tombstones, narrow trigger-maintained `data_revision`/per-table revisions/`db_epoch`, and atomic `memory_revisions` ledger).
   - Memory counts across the 5 project categories (`PROJECT_RULES`, `ARCHITECTURE`, `CONSTRAINTS`, `CONFIG_VALUES`, `NAMING`), global `USER_PROFILE`, archived memories, `pendingReviewCount` / `proposalCount`, and extracted `session_episodes`.
   - Calm-Memory turn queue counters (`pending`, `claimed`, `processed`, `failed`).
   - FTS5 index consistency and active/stale SQLite lease cleanup.
@@ -65,7 +65,7 @@ Use this skill when the user asks to audit, repair, verify, snapshot, restore, c
 ## 6. WAL Snapshots & Rollback
 
 - Before bulk curation, audit, or manual migrations, create an online WAL snapshot (`VACUUM INTO` + `PRAGMA integrity_check`) from the **Ops** tab (**Create Snapshot**) or via CLI (`magic-memory snapshot create`).
-- To roll back, click **Restore** -> **Confirm Restore** in the **Ops** tab (or run `magic-memory snapshot restore <filename>`). Restore acquires the exclusive `maintenance:restore` lease, validates snapshot integrity and the schema version fence (`<= v7`), automatically saves a `pre_restore` safety backup first, atomically swaps the SQLite file, cleans `-wal`/`-shm`, reopens the database, and bumps `db_epoch`. Because the SQLite database is shared, restoring a snapshot rolls back all projects together.
+- To roll back, click **Restore** -> **Confirm Restore** in the **Ops** tab (or run `magic-memory snapshot restore <filename>`). Restore acquires the exclusive `maintenance:restore` lease, validates snapshot integrity and the schema version fence (`<= v8`), automatically saves a `pre_restore` safety backup first, atomically swaps the SQLite file, cleans `-wal`/`-shm`, reopens the database, and bumps `db_epoch`. Because the SQLite database is shared, restoring a snapshot rolls back all projects together.
 
 ## 7. Cross-Repo & Cross-Harness Project Identity
 

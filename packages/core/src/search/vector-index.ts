@@ -284,6 +284,17 @@ interface SlabFingerprint {
   readonly maxUpdatedAt: number
   readonly idSum: number
   readonly activeEntityCount: number
+  readonly activeEntityIdSum: number
+}
+
+function fingerprintsEqual(a: SlabFingerprint, b: SlabFingerprint): boolean {
+  return (
+    a.count === b.count
+    && a.maxUpdatedAt === b.maxUpdatedAt
+    && a.idSum === b.idSum
+    && a.activeEntityCount === b.activeEntityCount
+    && a.activeEntityIdSum === b.activeEntityIdSum
+  )
 }
 
 export interface VectorSlab {
@@ -516,23 +527,47 @@ class SlabHandle implements VectorSlab {
 
 const FINGERPRINT_MEMORY_SQL =
   'SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), 0) AS max_ts, COALESCE(SUM(target_id), 0) AS id_sum, '
-  + "(SELECT COUNT(*) FROM memories WHERE status = 'active') AS active_cnt "
+  + "(SELECT COUNT(*) FROM memories WHERE status = 'active') AS active_cnt, "
+  + "(SELECT COALESCE(SUM(id), 0) FROM memories WHERE status = 'active') AS active_id_sum "
   + "FROM memory_embeddings WHERE target_kind = 'memory' AND provider_model = ?"
+
+const FINGERPRINT_MEMORY_DIMS_SQL =
+  'SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), 0) AS max_ts, COALESCE(SUM(target_id), 0) AS id_sum, '
+  + "(SELECT COUNT(*) FROM memories WHERE status = 'active') AS active_cnt, "
+  + "(SELECT COALESCE(SUM(id), 0) FROM memories WHERE status = 'active') AS active_id_sum "
+  + "FROM memory_embeddings WHERE target_kind = 'memory' AND provider_model = ? AND dims = ?"
 
 const FINGERPRINT_EPISODE_SQL =
   'SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), 0) AS max_ts, COALESCE(SUM(target_id), 0) AS id_sum, '
-  + '(SELECT COUNT(*) FROM session_episodes) AS active_cnt '
+  + '(SELECT COUNT(*) FROM session_episodes) AS active_cnt, '
+  + '(SELECT COALESCE(SUM(id), 0) FROM session_episodes) AS active_id_sum '
   + "FROM memory_embeddings WHERE target_kind = 'episode' AND provider_model = ?"
+
+const FINGERPRINT_EPISODE_DIMS_SQL =
+  'SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), 0) AS max_ts, COALESCE(SUM(target_id), 0) AS id_sum, '
+  + '(SELECT COUNT(*) FROM session_episodes) AS active_cnt, '
+  + '(SELECT COALESCE(SUM(id), 0) FROM session_episodes) AS active_id_sum '
+  + "FROM memory_embeddings WHERE target_kind = 'episode' AND provider_model = ? AND dims = ?"
 
 const LOAD_MEMORY_EMBEDDINGS_SQL =
   'SELECT e.target_id, e.vector_blob, m.project_id, m.status '
   + 'FROM memory_embeddings e LEFT JOIN memories m ON m.id = e.target_id '
   + "WHERE e.target_kind = 'memory' AND e.provider_model = ?"
 
+const LOAD_MEMORY_EMBEDDINGS_DIMS_SQL =
+  'SELECT e.target_id, e.vector_blob, m.project_id, m.status '
+  + 'FROM memory_embeddings e LEFT JOIN memories m ON m.id = e.target_id '
+  + "WHERE e.target_kind = 'memory' AND e.provider_model = ? AND e.dims = ?"
+
 const LOAD_EPISODE_EMBEDDINGS_SQL =
   'SELECT e.target_id, e.vector_blob, ep.project_id '
   + 'FROM memory_embeddings e LEFT JOIN session_episodes ep ON ep.id = e.target_id '
   + "WHERE e.target_kind = 'episode' AND e.provider_model = ?"
+
+const LOAD_EPISODE_EMBEDDINGS_DIMS_SQL =
+  'SELECT e.target_id, e.vector_blob, ep.project_id '
+  + 'FROM memory_embeddings e LEFT JOIN session_episodes ep ON ep.id = e.target_id '
+  + "WHERE e.target_kind = 'episode' AND e.provider_model = ? AND e.dims = ?"
 
 interface RawSlabRow {
   readonly target_id: number
@@ -570,44 +605,75 @@ export class InMemoryVectorIndex {
     }
   }
 
-  getSlab(targetKind: EmbeddingTargetKind, providerModel: string): VectorSlab {
-    const key = `${targetKind}\0${providerModel}`
-    const stamp = this.storage.getDataRevisionStamp()
+  getSlab(
+    targetKind: EmbeddingTargetKind,
+    providerModel: string,
+    expectedDims?: number,
+    precomputedStamp?: string,
+  ): VectorSlab {
+    const dimsFilter = typeof expectedDims === 'number' && Number.isInteger(expectedDims) && expectedDims > 0
+      ? expectedDims
+      : 0
+    const key = `${targetKind}\0${providerModel}\0${dimsFilter}`
+    const stamp = precomputedStamp ?? this.storage.getScopedRevisionStamp(
+      targetKind === 'memory' ? 'memory-slab' : 'episode-slab',
+    )
     const existing = this.slabs.get(key)
     if (existing && existing.lastStamp === stamp) {
       return existing
     }
 
-    const fp = this.readFingerprint(targetKind, providerModel)
-    const rebuilt = this.buildSlab(targetKind, providerModel, stamp, fp)
+    const fp = this.readFingerprint(targetKind, providerModel, dimsFilter)
+    if (existing && fingerprintsEqual(existing.fingerprint, fp)) {
+      existing.lastStamp = stamp
+      return existing
+    }
+
+    const rebuilt = this.buildSlab(targetKind, providerModel, dimsFilter, stamp, fp)
     this.slabs.set(key, rebuilt)
     return rebuilt
   }
 
-  private readFingerprint(targetKind: EmbeddingTargetKind, providerModel: string): SlabFingerprint {
-    const sql = targetKind === 'memory' ? FINGERPRINT_MEMORY_SQL : FINGERPRINT_EPISODE_SQL
-    const row = this.storage.prepareCached(sql).get(providerModel) as
-      | { cnt?: number; max_ts?: number; id_sum?: number; active_cnt?: number }
+  private readFingerprint(
+    targetKind: EmbeddingTargetKind,
+    providerModel: string,
+    dimsFilter: number,
+  ): SlabFingerprint {
+    const hasDims = dimsFilter > 0
+    const sql = targetKind === 'memory'
+      ? (hasDims ? FINGERPRINT_MEMORY_DIMS_SQL : FINGERPRINT_MEMORY_SQL)
+      : (hasDims ? FINGERPRINT_EPISODE_DIMS_SQL : FINGERPRINT_EPISODE_SQL)
+    const row = (hasDims
+      ? this.storage.prepareCached(sql).get(providerModel, dimsFilter)
+      : this.storage.prepareCached(sql).get(providerModel)) as
+      | { cnt?: number; max_ts?: number; id_sum?: number; active_cnt?: number; active_id_sum?: number }
       | undefined
     return {
       count: Number(row?.cnt ?? 0),
       maxUpdatedAt: Number(row?.max_ts ?? 0),
       idSum: Number(row?.id_sum ?? 0),
       activeEntityCount: Number(row?.active_cnt ?? 0),
+      activeEntityIdSum: Number(row?.active_id_sum ?? 0),
     }
   }
 
   private buildSlab(
     targetKind: EmbeddingTargetKind,
     providerModel: string,
+    dimsFilter: number,
     stamp: string,
     fingerprint: SlabFingerprint,
   ): SlabHandle {
-    const sql = targetKind === 'memory' ? LOAD_MEMORY_EMBEDDINGS_SQL : LOAD_EPISODE_EMBEDDINGS_SQL
-    const rawRows = this.storage.prepareCached(sql).all(providerModel) as unknown as RawSlabRow[]
+    const hasDims = dimsFilter > 0
+    const sql = targetKind === 'memory'
+      ? (hasDims ? LOAD_MEMORY_EMBEDDINGS_DIMS_SQL : LOAD_MEMORY_EMBEDDINGS_SQL)
+      : (hasDims ? LOAD_EPISODE_EMBEDDINGS_DIMS_SQL : LOAD_EPISODE_EMBEDDINGS_SQL)
+    const rawRows = (hasDims
+      ? this.storage.prepareCached(sql).all(providerModel, dimsFilter)
+      : this.storage.prepareCached(sql).all(providerModel)) as unknown as RawSlabRow[]
 
     const validRows: RawSlabRow[] = []
-    let dims = 0
+    let dims = dimsFilter
     for (const row of rawRows) {
       if (!row.vector_blob || row.vector_blob.byteLength < 4) continue
       // Skip archived/superseded memories when a real memory row exists

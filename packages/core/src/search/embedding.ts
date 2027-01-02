@@ -142,9 +142,17 @@ export function formatGeminiInputText(item: EmbedInputItem, purpose: EmbedPurpos
   return `title: ${title || 'none'} | text: ${item.text}`
 }
 
+export function resolveOutputDimensionality(config: Readonly<EmbeddingConfig>): number | undefined {
+  const raw = config.outputDimensionality
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined
+  const rounded = Math.round(raw)
+  return rounded >= 64 && rounded <= 3_072 ? rounded : undefined
+}
+
 export function providerModelKey(config: Readonly<EmbeddingConfig>): string {
   const model = config.provider === 'gemini' ? normalizeGeminiModelId(config.model) : config.model.trim()
-  return `${config.provider}:${model}`
+  const dims = resolveOutputDimensionality(config)
+  return dims !== undefined ? `${config.provider}:${model}@${dims}d` : `${config.provider}:${model}`
 }
 
 export class EmbeddingService {
@@ -515,6 +523,7 @@ export class EmbeddingService {
     }
 
     const apiKey = resolveEmbeddingApiKey(config)
+    const outputDims = resolveOutputDimensionality(config)
     const headers: Record<string, string> = { 'content-type': 'application/json' }
     let payload: unknown
 
@@ -528,13 +537,18 @@ export class EmbeddingService {
           model: `models/${model}`,
           content: { parts: [{ text: formatGeminiInputText(item, purpose, model) }] },
           taskType,
+          ...(outputDims !== undefined ? { outputDimensionality: outputDims } : {}),
           ...(purpose === 'document' && !usePrefixes && cleanTitle ? { title: cleanTitle } : {}),
         }
       }
       payload = isBatch ? { requests: items.map(buildReq) } : buildReq(items[0]!)
     } else {
       if (apiKey) headers['authorization'] = `Bearer ${apiKey}`
-      payload = { model, input: items.map(item => item.text) }
+      payload = {
+        model,
+        input: items.map(item => item.text),
+        ...(outputDims !== undefined ? { dimensions: outputDims } : {}),
+      }
     }
 
     const http = await this.postJsonWithTimeout(endpoint, headers, payload, config.timeoutMs, signal)

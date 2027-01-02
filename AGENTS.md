@@ -1,12 +1,12 @@
 # Magic Memory -- Repository Agent Guide
 
-Cross-agent, KV-cache-stable persistent memory monorepo (AGY plugin + DSH plugin + local `magic-memoryd` daemon + CLI + embedded 5-tab React Web/MCP App UI) backed by Node.js built-in `node:sqlite` (WAL + FTS5 schema v7, zero native Node addons).
+Cross-agent, KV-cache-stable persistent memory monorepo (AGY plugin + DSH plugin + local `magic-memoryd` daemon + CLI + embedded 5-tab React Web/MCP App UI) backed by Node.js built-in `node:sqlite` (WAL + FTS5 schema v8, zero native Node addons).
 
 ## Stack & Layout
 
 - **Stack**: TypeScript + Node.js (`>=24.9.0`, built-in `node:sqlite`) + `pnpm` 5-package workspace + React 18 + Vitest + esbuild + zero-dependency POSIX C / Windows Go native hook clients
 - **Key paths**:
-  - `packages/core/` -- `@magic-memory/core`: SQLite schema v7 engine (human approval gate, non-destructive AI change proposals, semantic rejection suppression, 280/400 atomic length & anti-pollution policy), hybrid CJK + code FTS5/vector search, Gemini Decision 2 gate, Calm-Memory turn queue, WAL snapshots, 3-task Dreamer (`housekeep`, `curate`, `audit`), structured errors (`errors.ts`), daily rolling JSONL logs & audit trail (`logging.ts`)
+  - `packages/core/` -- `@magic-memory/core`: SQLite schema v8 engine (human approval gate, non-destructive AI change proposals, semantic rejection suppression, 280/400 atomic length & anti-pollution policy), hybrid CJK + code BM25/vector search, Gemini Decision 2 gate, Calm-Memory turn queue, worker-offloaded WAL snapshots, 3-task Dreamer (`housekeep`, `curate`, `audit`), structured errors (`errors.ts`), daily rolling JSONL logs & audit trail (`logging.ts`)
   - `packages/ui/` -- `@magic-memory/ui`: shared 5-tab React 18 dashboard (`Memories`, `Review`, `Episodes`, `Ops`, `Settings`), 3-host Light/Dark CSS tokens (`src/styles.ts`), UTF-8 JSON locales (`src/locales/{en,zh-CN}.json`)
   - `packages/daemon/` -- `@magic-memory/daemon`: unified `magic-memory` CLI (`dist/cli.mjs`, incl. `review` subcommands), `magic-memoryd` HTTP + Streamable HTTP MCP + SSE + `HookSocketServer`, single-file Web UI (`dist/web-ui.html`), `doctor`/`status`/`logs`/`debug-bundle`
   - `packages/plugin-dsh/` -- `dsh-magic-memory`: npm-publishable DeepSeek Harness plugin (`dist/index.js`, `dist/client.js`, zero `workspace:*` runtime deps)

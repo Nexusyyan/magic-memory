@@ -15,6 +15,8 @@ import type { BatchClaim, HarnessId, TurnQueueItem, TurnQueueStats, TurnQueueSta
 import type { MemoryDatabase } from './database.js'
 
 export const MAX_TURN_FIELD_CHARS = 20_000
+export const PROCESSED_PROMPT_PREVIEW_CHARS = 240
+export const DEFAULT_MAX_PROCESSED_TURNS = 200
 export const DEFAULT_IDLE_DEBOUNCE_SECONDS = 300
 export const DEFAULT_MAX_WAIT_SECONDS = 900
 export const DEFAULT_BATCH_SIZE = 25
@@ -184,7 +186,10 @@ export class TurnQueueManager {
     return this.storage.transaction(() => Number(
       this.storage.db.prepare(
         `UPDATE turn_queue
-         SET status = 'processed', lease_token = NULL, lease_expires_at = NULL, error = NULL, extracted_summary = ?, processed_at = ?
+         SET status = 'processed', lease_token = NULL, lease_expires_at = NULL, error = NULL,
+             extracted_summary = ?, processed_at = ?,
+             user_prompt = SUBSTR(user_prompt, 1, ${PROCESSED_PROMPT_PREVIEW_CHARS}),
+             assistant_response = '', tool_summary = ''
          WHERE batch_id = ? AND lease_token = ? AND status = 'claimed'`,
       ).run(extractedSummary ?? null, now, batchId, leaseToken).changes,
     ))
@@ -210,7 +215,10 @@ export class TurnQueueManager {
         acknowledged = Number(
           this.storage.db.prepare(
             `UPDATE turn_queue
-             SET status = 'processed', lease_token = NULL, lease_expires_at = NULL, error = NULL, extracted_summary = ?, processed_at = ?
+             SET status = 'processed', lease_token = NULL, lease_expires_at = NULL, error = NULL,
+                 extracted_summary = ?, processed_at = ?,
+                 user_prompt = SUBSTR(user_prompt, 1, ${PROCESSED_PROMPT_PREVIEW_CHARS}),
+                 assistant_response = '', tool_summary = ''
              WHERE batch_id = ? AND lease_token = ? AND status = 'claimed' AND id IN (${ph})`,
           ).run(extractedSummary ?? null, now, batchId, leaseToken, ...uniqueIds).changes,
         )
@@ -271,11 +279,50 @@ export class TurnQueueManager {
     })
   }
 
-  pruneProcessedTurns(olderThanDays = 14, now: number = Date.now()): number {
+  pruneProcessedTurns(
+    olderThanDays = 14,
+    now: number = Date.now(),
+    maxKeepProcessed: number = DEFAULT_MAX_PROCESSED_TURNS,
+  ): number {
     const cutoff = now - Math.max(0, olderThanDays) * 86_400_000
-    return this.storage.transaction(() =>
-      Number(this.storage.db.prepare("DELETE FROM turn_queue WHERE status = 'processed' AND processed_at IS NOT NULL AND processed_at < ?").run(cutoff).changes),
-    )
+    const keepCap = Math.max(0, Math.floor(maxKeepProcessed))
+    return this.storage.transaction(() => {
+      const expired = Number(
+        this.storage.db
+          .prepare(
+            "DELETE FROM turn_queue WHERE status = 'processed' AND COALESCE(processed_at, created_at) < ?",
+          )
+          .run(cutoff).changes,
+      )
+      const overflow = keepCap > 0
+        ? Number(
+            this.storage.db
+              .prepare(
+                `DELETE FROM turn_queue
+                 WHERE status = 'processed'
+                   AND id NOT IN (
+                     SELECT id FROM turn_queue
+                     WHERE status = 'processed'
+                     ORDER BY COALESCE(processed_at, created_at) DESC, id DESC
+                     LIMIT ?
+                   )`,
+              )
+              .run(keepCap).changes,
+          )
+        : 0
+      // Compact any legacy processed rows that still retain full raw prompt/reply payloads
+      this.storage.db
+        .prepare(
+          `UPDATE turn_queue
+           SET user_prompt = SUBSTR(user_prompt, 1, ${PROCESSED_PROMPT_PREVIEW_CHARS}),
+               assistant_response = '',
+               tool_summary = ''
+           WHERE status = 'processed'
+             AND (LENGTH(assistant_response) > 0 OR LENGTH(tool_summary) > 0 OR LENGTH(user_prompt) > ${PROCESSED_PROMPT_PREVIEW_CHARS})`,
+        )
+        .run()
+      return expired + overflow
+    })
   }
 
   /** Strictly read-only queue summary counting expired claimed leases as pending without writing. */

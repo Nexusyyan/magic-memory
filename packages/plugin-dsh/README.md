@@ -4,14 +4,14 @@
 [![DSH >=0.2.0-rc.1](https://img.shields.io/badge/DSH-%3E%3D0.2.0--rc.1-4d6bfe)](https://github.com/deepseek-ai/deepseek-harness)
 [![Zero Native Deps](https://img.shields.io/badge/native%20addons-0-success)](#multi-end-compatibility)
 
-A closed-loop cross-session memory plugin for **DeepSeek Harness (DSH)** inspired by `cortexkit/magic-context`. Built on Node.js built-in `node:sqlite` + FTS5 (**schema v7** with human approval gate, non-destructive AI change proposals, semantic `human_reject` anti-resurrection tombstones, atomic 280/400 char & anti-pollution policy, trigger-maintained `data_revision`/`db_epoch`, and atomic `memory_revisions` history & rollback, zero native compilation), strict prompt KV-cache preservation, out-of-band session extraction, **3-task Dreamer** self-maintenance (`housekeep`, `curate`, `audit`), optional **Gemini Native Embedding** and **Gemini Decision 2** semantic gating, and a native **5-tab** Web/Desktop UI.
+A closed-loop cross-session memory plugin for **DeepSeek Harness (DSH)** inspired by `cortexkit/magic-context`. Built on Node.js built-in `node:sqlite` + FTS5 (**schema v8** with human approval gate, non-destructive AI change proposals, semantic `human_reject` anti-resurrection tombstones, atomic 280/400 char & anti-pollution policy, narrow trigger-maintained `data_revision`/`db_epoch`, and atomic `memory_revisions` history & rollback, zero native compilation), strict prompt KV-cache preservation, out-of-band session extraction, **3-task Dreamer** self-maintenance (`housekeep`, `curate`, `audit`), optional **Gemini Native Embedding** and **Gemini Decision 2** semantic gating, and a native **5-tab** Web/Desktop UI.
 
 ---
 
 ## Features
 
 - **Lightweight Memory Enhancement Mode**: Never rewrites, truncates, or conflicts with DSH's native compaction (`compaction-basic` / `tool-result-pruner`) or session event schema.
-- **Structured Schema v7 Memory Model & Human Approval Gate**:
+- **Structured Schema v8 Memory Model & Human Approval Gate**:
   - 5 project categories: `PROJECT_RULES`, `ARCHITECTURE`, `CONSTRAINTS`, `CONFIG_VALUES`, `NAMING`
   - Global cross-project `USER_PROFILE` (`__global__`)
   - **Human Approval Gate**: Only `approval_state = 'approved'` and non-`stale`/non-`conflict` memories enter `<magic-memory-baseline>`. AI writes start `pending` (search-only `[unconfirmed]` drafts); human-only `approve`/`demote`/`reject`/`proposal` controls live exclusively in the **Review** tab and CLI (`magic-memory review ... --json`); human rejections record `human_reject` tombstones with lexical + vector semantic anti-resurrection
@@ -117,7 +117,7 @@ OS support: **macOS**, **Windows**, **Linux** (requires Node.js `>=24.9.0`, zero
 
 ### Slash Commands (`ctx.commands`, when available)
 
-- `/ctx-status`: Overview of project memories, schema v7 DB stats, pending review / proposal counts, KV-cache Defer ratio, and Dreamer health
+- `/ctx-status`: Overview of project memories, schema v8 DB stats, pending review / proposal counts, KV-cache Defer ratio, and Dreamer health
 - `/ctx-extract`: Force immediate background extraction of the active session
 - `/ctx-dream [housekeep|curate|audit] [all]`: Run one or all 3 Dreamer maintenance tasks (optionally across all projects)
 - `/ctx-sync`: Schedule a fresh `<magic-memory-baseline>` re-anchor for the next model step

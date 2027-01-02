@@ -480,7 +480,7 @@ describe('Dreamer claim-safety guardrails, provenance tracking, and pre-dreamer 
       content: 'Snapshot failure must not block audit.',
       importance: 70,
     }).memory
-    failEngine.snapshots.createSnapshot = () => {
+    failEngine.snapshots.createSnapshotAsync = async () => {
       throw new Error('simulated disk full')
     }
     const failAdapter = makeMockAdapter('mock-snap', 'snap-model', () => `<audit><verdict id="${fm.id}" action="verified" /></audit>`)

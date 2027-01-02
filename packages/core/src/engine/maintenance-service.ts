@@ -43,7 +43,7 @@ export interface MaintenanceServiceDeps {
 }
 
 export interface RunDoctorOptions {
-  /** When `true` on a writable DB, rebuilds mismatched `memory_fts` and cleans stale leases. Defaults to `false` (strictly read-only check). */
+  /** When `true` on a writable DB, repairs mismatched `session_highlights_fts` / missing `search_tokens` and cleans stale leases. Defaults to `false` (strictly read-only check). */
   readonly repair?: boolean
 }
 
@@ -84,6 +84,15 @@ export class MaintenanceService {
     )
     countsByCategory.USER_PROFILE = globalProfileCount
     const reviewStats = this.deps.store.countGlobalReviewStats()
+    const needsReviewRow = this.storage.db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(CASE WHEN verification_state IN ('stale', 'conflict') THEN 1 ELSE 0 END), 0) AS needs_review_cnt,
+           COALESCE(SUM(CASE WHEN verification_state = 'conflict' THEN 1 ELSE 0 END), 0) AS conflict_cnt
+         FROM memories
+         WHERE project_id IN (?, ?) AND status = 'active'`,
+      )
+      .get(projectId, GLOBAL_PROJECT_ID) as { needs_review_cnt?: number; conflict_cnt?: number } | undefined
 
     return {
       project: this.deps.store.getProject(projectId),
@@ -96,6 +105,8 @@ export class MaintenanceService {
       globalProfileCount,
       pendingReviewCount: reviewStats.pendingReviewCount,
       proposalCount: reviewStats.proposalCount,
+      needsReviewCount: Number(needsReviewRow?.needs_review_cnt ?? 0),
+      conflictReviewCount: Number(needsReviewRow?.conflict_cnt ?? 0),
       episodeCount: this.countQuery('SELECT COUNT(*) AS cnt FROM session_episodes WHERE project_id = ?', projectId),
       embeddingProvider: cfg.embedding.provider,
       embeddedMemoryCount: this.deps.embeddings.countEmbeddedMemories(projectId),
@@ -208,17 +219,23 @@ export class MaintenanceService {
     })
 
     const activeMemCount = this.countQuery("SELECT COUNT(*) AS cnt FROM memories WHERE status = 'active'")
-    const ftsCount = this.countQuery('SELECT COUNT(*) AS cnt FROM memory_fts')
+    const missingMemTokens = this.countQuery(
+      "SELECT COUNT(*) AS cnt FROM memories WHERE status = 'active' AND TRIM(search_tokens) = ''",
+    )
+    const highlightCount = this.countQuery('SELECT COUNT(*) AS cnt FROM session_highlights')
+    const highlightFtsCount = this.countQuery('SELECT COUNT(*) AS cnt FROM session_highlights_fts')
 
-    let ftsConsistent = activeMemCount === ftsCount
+    let ftsConsistent = missingMemTokens === 0 && highlightCount === highlightFtsCount
     if (!ftsConsistent) {
       if (repair) {
         this.rebuildMemoryFts()
-        warnings.push(`Rebuilt memory_fts index (was ${ftsCount} rows, expected ${activeMemCount}).`)
+        warnings.push(
+          `Rebuilt search index (session_highlights_fts was ${highlightFtsCount}/${highlightCount}, missing memory tokens=${missingMemTokens}).`,
+        )
         ftsConsistent = true
       } else {
         warnings.push(
-          `memory_fts index mismatch (found ${ftsCount} rows, expected ${activeMemCount}); run doctor with repair=true to rebuild.`,
+          `Search index mismatch (session_highlights_fts ${highlightFtsCount}/${highlightCount}, missing memory search_tokens=${missingMemTokens}); run doctor with repair=true to rebuild.`,
         )
       }
     }
@@ -226,9 +243,9 @@ export class MaintenanceService {
       id: 'storage.fts5',
       ok: ftsConsistent,
       detail: ftsConsistent
-        ? `memory_fts synced (${activeMemCount} active memories indexed)`
-        : `memory_fts mismatch (indexed ${ftsCount}, expected ${activeMemCount})`,
-      hint: ftsConsistent ? '' : 'Run `magic-memory doctor --repair` to rebuild the FTS5 index.',
+        ? `Search index synced (${activeMemCount} active memories tokenized, ${highlightCount} highlights indexed)`
+        : `Search index mismatch (highlights_fts=${highlightFtsCount}/${highlightCount}, missing memory tokens=${missingMemTokens})`,
+      hint: ftsConsistent ? '' : 'Run `magic-memory doctor --repair` to rebuild search tokens and session_highlights_fts.',
     })
 
     const cfg = this.deps.settings.getConfig()
@@ -266,18 +283,26 @@ export class MaintenanceService {
 
   rebuildMemoryFts(): void {
     this.storage.transaction(() => {
-      this.storage.db.prepare('DELETE FROM memory_fts').run()
-      const rows = this.storage.db
-        .prepare("SELECT id, project_id, category, content FROM memories WHERE status = 'active'")
-        .all() as { id: number; project_id: string; category: string; content: string }[]
-      const ins = this.storage.db.prepare(
-        'INSERT INTO memory_fts (rowid, search_tokens, category, project_id) VALUES (?, ?, ?, ?)',
+      const memRows = this.storage.db
+        .prepare("SELECT id, content FROM memories WHERE status = 'active'")
+        .all() as { id: number; content: string }[]
+      const updMem = this.storage.db.prepare('UPDATE memories SET search_tokens = ? WHERE id = ?')
+      for (const row of memRows) {
+        updMem.run(tokenizeForSearch(row.content), row.id)
+      }
+
+      this.storage.db.prepare('DELETE FROM session_highlights_fts').run()
+      const hlRows = this.storage.db
+        .prepare('SELECT id, project_id, content, search_tokens FROM session_highlights')
+        .all() as { id: number; project_id: string; content: string; search_tokens: string }[]
+      const insHlFts = this.storage.db.prepare(
+        'INSERT INTO session_highlights_fts (rowid, search_tokens, project_id) VALUES (?, ?, ?)',
       )
-      const upd = this.storage.db.prepare('UPDATE memories SET search_tokens = ? WHERE id = ?')
-      for (const row of rows) {
-        const tokens = tokenizeForSearch(row.content)
-        upd.run(tokens, row.id)
-        ins.run(row.id, tokens, row.category, row.project_id)
+      const updHl = this.storage.db.prepare('UPDATE session_highlights SET search_tokens = ? WHERE id = ?')
+      for (const row of hlRows) {
+        const tokens = row.search_tokens?.trim() ? row.search_tokens : tokenizeForSearch(row.content)
+        if (!row.search_tokens?.trim()) updHl.run(tokens, row.id)
+        insHlFts.run(row.id, tokens, row.project_id)
       }
     })
   }
@@ -393,6 +418,10 @@ export class MaintenanceService {
 
   createSnapshot(tag = 'manual', maxKeep?: number): SnapshotInfo {
     return this.deps.snapshots.createSnapshot(tag, maxKeep)
+  }
+
+  createSnapshotAsync(tag = 'manual', maxKeep?: number, signal?: AbortSignal): Promise<SnapshotInfo> {
+    return this.deps.snapshots.createSnapshotAsync(tag, maxKeep, signal)
   }
 
   listSnapshots(): SnapshotInfo[] {

@@ -567,7 +567,7 @@ async function dispatchMagicMemoryActionInner(
       case 'snapshots.list':
         return ok({ snapshots: engine.snapshots.listSnapshots() })
       case 'snapshots.create':
-        return ok({ snapshot: engine.snapshots.createSnapshot(nonEmptyStr(body['tag']) ?? 'manual') })
+        return ok({ snapshot: await engine.snapshots.createSnapshotAsync(nonEmptyStr(body['tag']) ?? 'manual', undefined, signal) })
       case 'snapshots.restore': {
         const filename = nonEmptyStr(body['filename'])
         if (!filename) return fail('magic-memory/invalid-snapshot', 'Snapshot filename is required')

@@ -208,8 +208,8 @@ describe('Schema v6 triggers, monotonic data_revision caches, db_epoch, and snap
     raw.close()
 
     const engine = makeEngine({ dbPath }, { busyTimeoutMs: 250 })
-    expect(LATEST_SUPPORTED_VERSION).toBe(7)
-    expect(engine.storage.schemaVersion).toBe(7)
+    expect(LATEST_SUPPORTED_VERSION).toBe(8)
+    expect(engine.storage.schemaVersion).toBe(8)
     expect(engine.storage.busyTimeoutMs).toBe(250)
     const busyRow = engine.storage.db.prepare('PRAGMA busy_timeout').get() as { timeout?: number }
     expect(busyRow.timeout).toBe(250)

@@ -18,13 +18,18 @@
  *       Dreamer change proposals (`proposal_op`, `proposal_content`, `proposal_reason`,
  *       `proposal_at`) on `memories`, plus semantic anti-resurrection columns
  *       (`rejection_kind`, `search_tokens`, `embedding`) on `memory_tombstones`.
+ * - v8: Narrow `trg_memories_rev_upd` column trigger (excludes `retrieval_count`), per-table
+ *       revision counters (`memories_rev`, `episodes_rev`, `embeddings_rev`), covering embedding
+ *       fingerprint index (`idx_embeddings_kind_model_fp`), processed turn_queue index and
+ *       payload compaction, and removal of retired `memory_fts`/`episode_fts` tables (superseded
+ *       by `InMemoryBm25Index`).
  */
 
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { GLOBAL_PROJECT_ID } from '../shared/types.js'
 
-export const LATEST_SUPPORTED_VERSION = 7
+export const LATEST_SUPPORTED_VERSION = 8
 
 export class SchemaFenceError extends Error {
   readonly code = 'SCHEMA_FENCE_UNSUPPORTED'
@@ -42,7 +47,7 @@ export class SchemaFenceError extends Error {
   }
 }
 
-const V7_SCHEMA_SQL = `
+const V8_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   version INTEGER NOT NULL,
@@ -125,13 +130,6 @@ CREATE TABLE IF NOT EXISTS memory_revisions (
 CREATE INDEX IF NOT EXISTS idx_memory_revisions_mem ON memory_revisions(memory_id, version DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_memory_revisions_project_time ON memory_revisions(project_id, created_at DESC, id DESC);
 
-CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
-  search_tokens,
-  category UNINDEXED,
-  project_id UNINDEXED,
-  tokenize = 'unicode61'
-);
-
 CREATE TABLE IF NOT EXISTS session_episodes (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id TEXT NOT NULL,
@@ -152,12 +150,6 @@ CREATE TABLE IF NOT EXISTS session_episodes (
 CREATE INDEX IF NOT EXISTS idx_episodes_project ON session_episodes(project_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_episodes_session ON session_episodes(session_id, end_seq DESC);
 CREATE INDEX IF NOT EXISTS idx_episodes_project_status ON session_episodes(project_id, status, created_at DESC);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS episode_fts USING fts5(
-  search_tokens,
-  project_id UNINDEXED,
-  tokenize = 'unicode61'
-);
 
 CREATE TABLE IF NOT EXISTS session_highlights (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -191,7 +183,8 @@ CREATE TABLE IF NOT EXISTS memory_embeddings (
   PRIMARY KEY (target_kind, target_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_embeddings_model ON memory_embeddings(provider_model);
+CREATE INDEX IF NOT EXISTS idx_embeddings_kind_model_fp
+  ON memory_embeddings(target_kind, provider_model, updated_at, target_id);
 
 CREATE TABLE IF NOT EXISTS vector_index_jobs (
   target_kind TEXT NOT NULL,
@@ -252,6 +245,7 @@ CREATE TABLE IF NOT EXISTS turn_queue (
 CREATE INDEX IF NOT EXISTS idx_turn_queue_status ON turn_queue(status, id);
 CREATE INDEX IF NOT EXISTS idx_turn_queue_batch ON turn_queue(batch_id);
 CREATE INDEX IF NOT EXISTS idx_turn_queue_lease ON turn_queue(status, lease_expires_at);
+CREATE INDEX IF NOT EXISTS idx_turn_queue_processed ON turn_queue(status, processed_at);
 
 CREATE TABLE IF NOT EXISTS leases (
   lease_key TEXT PRIMARY KEY,
@@ -384,6 +378,7 @@ CREATE TABLE IF NOT EXISTS turn_queue (
 CREATE INDEX IF NOT EXISTS idx_turn_queue_status ON turn_queue(status, id);
 CREATE INDEX IF NOT EXISTS idx_turn_queue_batch ON turn_queue(batch_id);
 CREATE INDEX IF NOT EXISTS idx_turn_queue_lease ON turn_queue(status, lease_expires_at);
+CREATE INDEX IF NOT EXISTS idx_turn_queue_processed ON turn_queue(status, processed_at);
 
 CREATE TABLE IF NOT EXISTS vector_index_jobs (
   target_kind TEXT NOT NULL,
@@ -474,58 +469,116 @@ CREATE INDEX IF NOT EXISTS idx_memory_tombstones_rejection
   ON memory_tombstones(project_id, rejection_kind, created_at DESC, id DESC);
 `
 
-const V6_REVISION_BUMP_STMT = `
+function buildRevisionBumpStmt(metaKey: string): string {
+  return `
   INSERT INTO db_runtime_meta (key, value, updated_at)
-  VALUES ('data_revision', '1', CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER))
+  VALUES ('${metaKey}', '1', CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER))
   ON CONFLICT(key) DO UPDATE SET
     value = CAST(CAST(value AS INTEGER) + 1 AS TEXT),
     updated_at = excluded.updated_at;
 `
+}
 
-const V6_TRIGGERS_SQL = `
-CREATE TRIGGER IF NOT EXISTS trg_memories_rev_ins AFTER INSERT ON memories
+const DATA_REVISION_BUMP_STMT = buildRevisionBumpStmt('data_revision')
+const MEMORIES_REVISION_BUMP_STMT = buildRevisionBumpStmt('memories_rev')
+const EPISODES_REVISION_BUMP_STMT = buildRevisionBumpStmt('episodes_rev')
+const EMBEDDINGS_REVISION_BUMP_STMT = buildRevisionBumpStmt('embeddings_rev')
+
+// Explicitly excludes `retrieval_count` so read-path retrieval telemetry never invalidates
+// in-memory search corpora, BM25 indexes, baseline renders, or WASM vector slabs.
+const MEMORIES_SCOPED_UPDATE_COLS = [
+  'project_id',
+  'category',
+  'content',
+  'content_hash',
+  'search_tokens',
+  'importance',
+  'scope',
+  'status',
+  'source_kind',
+  'source_session_id',
+  'source_harness',
+  'backing_files_json',
+  'mapping_origin',
+  'verification_state',
+  'last_verified_at',
+  'pinned',
+  'superseded_by_id',
+  'conflict_with_id',
+  'conflict_reason',
+  'approval_state',
+  'approved_at',
+  'approved_by',
+  'proposal_op',
+  'proposal_content',
+  'proposal_reason',
+  'proposal_at',
+  'updated_at',
+].join(', ')
+
+const V8_TRIGGERS_SQL = `
+DROP TRIGGER IF EXISTS trg_memories_rev_ins;
+DROP TRIGGER IF EXISTS trg_memories_rev_upd;
+DROP TRIGGER IF EXISTS trg_memories_rev_del;
+DROP TRIGGER IF EXISTS trg_session_episodes_rev_ins;
+DROP TRIGGER IF EXISTS trg_session_episodes_rev_upd;
+DROP TRIGGER IF EXISTS trg_session_episodes_rev_del;
+DROP TRIGGER IF EXISTS trg_memory_embeddings_rev_ins;
+DROP TRIGGER IF EXISTS trg_memory_embeddings_rev_upd;
+DROP TRIGGER IF EXISTS trg_memory_embeddings_rev_del;
+
+CREATE TRIGGER trg_memories_rev_ins AFTER INSERT ON memories
 BEGIN
-${V6_REVISION_BUMP_STMT}
+${DATA_REVISION_BUMP_STMT}
+${MEMORIES_REVISION_BUMP_STMT}
 END;
 
-CREATE TRIGGER IF NOT EXISTS trg_memories_rev_upd AFTER UPDATE ON memories
+CREATE TRIGGER trg_memories_rev_upd AFTER UPDATE OF ${MEMORIES_SCOPED_UPDATE_COLS} ON memories
 BEGIN
-${V6_REVISION_BUMP_STMT}
+${DATA_REVISION_BUMP_STMT}
+${MEMORIES_REVISION_BUMP_STMT}
 END;
 
-CREATE TRIGGER IF NOT EXISTS trg_memories_rev_del AFTER DELETE ON memories
+CREATE TRIGGER trg_memories_rev_del AFTER DELETE ON memories
 BEGIN
-${V6_REVISION_BUMP_STMT}
+${DATA_REVISION_BUMP_STMT}
+${MEMORIES_REVISION_BUMP_STMT}
 END;
 
-CREATE TRIGGER IF NOT EXISTS trg_session_episodes_rev_ins AFTER INSERT ON session_episodes
+CREATE TRIGGER trg_session_episodes_rev_ins AFTER INSERT ON session_episodes
 BEGIN
-${V6_REVISION_BUMP_STMT}
+${DATA_REVISION_BUMP_STMT}
+${EPISODES_REVISION_BUMP_STMT}
 END;
 
-CREATE TRIGGER IF NOT EXISTS trg_session_episodes_rev_upd AFTER UPDATE ON session_episodes
+CREATE TRIGGER trg_session_episodes_rev_upd AFTER UPDATE ON session_episodes
 BEGIN
-${V6_REVISION_BUMP_STMT}
+${DATA_REVISION_BUMP_STMT}
+${EPISODES_REVISION_BUMP_STMT}
 END;
 
-CREATE TRIGGER IF NOT EXISTS trg_session_episodes_rev_del AFTER DELETE ON session_episodes
+CREATE TRIGGER trg_session_episodes_rev_del AFTER DELETE ON session_episodes
 BEGIN
-${V6_REVISION_BUMP_STMT}
+${DATA_REVISION_BUMP_STMT}
+${EPISODES_REVISION_BUMP_STMT}
 END;
 
-CREATE TRIGGER IF NOT EXISTS trg_memory_embeddings_rev_ins AFTER INSERT ON memory_embeddings
+CREATE TRIGGER trg_memory_embeddings_rev_ins AFTER INSERT ON memory_embeddings
 BEGIN
-${V6_REVISION_BUMP_STMT}
+${DATA_REVISION_BUMP_STMT}
+${EMBEDDINGS_REVISION_BUMP_STMT}
 END;
 
-CREATE TRIGGER IF NOT EXISTS trg_memory_embeddings_rev_upd AFTER UPDATE ON memory_embeddings
+CREATE TRIGGER trg_memory_embeddings_rev_upd AFTER UPDATE ON memory_embeddings
 BEGIN
-${V6_REVISION_BUMP_STMT}
+${DATA_REVISION_BUMP_STMT}
+${EMBEDDINGS_REVISION_BUMP_STMT}
 END;
 
-CREATE TRIGGER IF NOT EXISTS trg_memory_embeddings_rev_del AFTER DELETE ON memory_embeddings
+CREATE TRIGGER trg_memory_embeddings_rev_del AFTER DELETE ON memory_embeddings
 BEGIN
-${V6_REVISION_BUMP_STMT}
+${DATA_REVISION_BUMP_STMT}
+${EMBEDDINGS_REVISION_BUMP_STMT}
 END;
 `
 
@@ -579,13 +632,15 @@ function applyV5Migration(db: DatabaseSync): void {
 function seedRuntimeMeta(db: DatabaseSync, now: number): void {
   const stmt = db.prepare('INSERT OR IGNORE INTO db_runtime_meta (key, value, updated_at) VALUES (?, ?, ?)')
   stmt.run('data_revision', '1', now)
+  stmt.run('memories_rev', '1', now)
+  stmt.run('episodes_rev', '1', now)
+  stmt.run('embeddings_rev', '1', now)
   stmt.run('db_epoch', randomUUID(), now)
 }
 
 function applyV6Migration(db: DatabaseSync, now: number): void {
   db.exec(V6_UPGRADE_TABLES_SQL)
   seedRuntimeMeta(db, now)
-  db.exec(V6_TRIGGERS_SQL)
 }
 
 function applyV7Migration(db: DatabaseSync, now: number): void {
@@ -617,6 +672,26 @@ function applyV7Migration(db: DatabaseSync, now: number): void {
   )
 }
 
+function applyV8Migration(db: DatabaseSync, now: number): void {
+  seedRuntimeMeta(db, now)
+  db.exec(V8_TRIGGERS_SQL)
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_embeddings_kind_model_fp ON memory_embeddings(target_kind, provider_model, updated_at, target_id)',
+  )
+  db.exec('DROP INDEX IF EXISTS idx_embeddings_model')
+  db.exec('CREATE INDEX IF NOT EXISTS idx_turn_queue_processed ON turn_queue(status, processed_at)')
+  db.exec('DROP TABLE IF EXISTS memory_fts')
+  db.exec('DROP TABLE IF EXISTS episode_fts')
+  db.exec(
+    `UPDATE turn_queue
+     SET user_prompt = SUBSTR(user_prompt, 1, 240),
+         assistant_response = '',
+         tool_summary = ''
+     WHERE status = 'processed'
+       AND (LENGTH(assistant_response) > 0 OR LENGTH(tool_summary) > 0 OR LENGTH(user_prompt) > 240)`,
+  )
+}
+
 export function readSchemaVersion(db: DatabaseSync): number {
   const tableRow = db
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'")
@@ -630,7 +705,7 @@ export function readSchemaVersion(db: DatabaseSync): number {
 
 /**
  * Validate schema fence and apply pending migrations atomically.
- * Opening an already-current v7 database takes zero write locks.
+ * Opening an already-current v8 database takes zero write locks.
  */
 export function ensureSchema(db: DatabaseSync): number {
   const current = readSchemaVersion(db)
@@ -654,9 +729,9 @@ export function ensureSchema(db: DatabaseSync): number {
 
     const now = Date.now()
     if (rechecked === 0) {
-      db.exec(V7_SCHEMA_SQL)
+      db.exec(V8_SCHEMA_SQL)
       seedRuntimeMeta(db, now)
-      db.exec(V6_TRIGGERS_SQL)
+      db.exec(V8_TRIGGERS_SQL)
       db.prepare('INSERT INTO schema_meta (singleton, version, updated_at) VALUES (1, ?, ?)').run(
         LATEST_SUPPORTED_VERSION,
         now,
@@ -672,6 +747,7 @@ export function ensureSchema(db: DatabaseSync): number {
       if (rechecked < 5) applyV5Migration(db)
       if (rechecked < 6) applyV6Migration(db, now)
       if (rechecked < 7) applyV7Migration(db, now)
+      if (rechecked < 8) applyV8Migration(db, now)
       db.prepare('UPDATE schema_meta SET version = ?, updated_at = ? WHERE singleton = 1').run(
         LATEST_SUPPORTED_VERSION,
         now,

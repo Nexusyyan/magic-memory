@@ -4,7 +4,8 @@
 
 import type { DatabaseSync } from 'node:sqlite'
 import { DEDUP_THRESHOLDS, type ResolvedConfig } from '../config.js'
-import { cosineSimilarity, type EmbeddingService } from '../search/embedding.js'
+import { providerModelKey, type EmbeddingService } from '../search/embedding.js'
+import { unitNormalizeVector } from '../search/vector-index.js'
 import { computeContentHash, computeNearDuplicateSimilarity } from '../search/tokenizer.js'
 import {
   CATEGORY_PRIORITY,
@@ -428,26 +429,24 @@ export function mapSessionStateRow(r: SqlRow): SessionTelemetryState {
   }
 }
 
-function moveProjectTableWithFts(
+function moveHighlightsWithFts(
   db: DatabaseSync,
   fromId: string,
   toId: string,
-  table: 'session_episodes' | 'session_highlights',
-  ftsTable: 'episode_fts' | 'session_highlights_fts',
 ): number {
-  const rows = db.prepare(`SELECT id, search_tokens FROM ${table} WHERE project_id = ?`).all(fromId) as {
+  const rows = db.prepare('SELECT id, search_tokens FROM session_highlights WHERE project_id = ?').all(fromId) as {
     id: number
     search_tokens: string
   }[]
-  const moveStmt = db.prepare(`UPDATE ${table} SET project_id = ? WHERE id = ?`)
-  const delFts = db.prepare(`DELETE FROM ${ftsTable} WHERE rowid = ?`)
-  const insFts = db.prepare(`INSERT INTO ${ftsTable} (rowid, search_tokens, project_id) VALUES (?, ?, ?)`)
+  const moveStmt = db.prepare('UPDATE session_highlights SET project_id = ? WHERE id = ?')
+  const delFts = db.prepare('DELETE FROM session_highlights_fts WHERE rowid = ?')
+  const insFts = db.prepare('INSERT INTO session_highlights_fts (rowid, search_tokens, project_id) VALUES (?, ?, ?)')
   for (const row of rows) {
     moveStmt.run(toId, row.id)
     delFts.run(row.id)
     insFts.run(row.id, row.search_tokens, toId)
   }
-  db.prepare(`DELETE FROM ${ftsTable} WHERE project_id = ?`).run(fromId)
+  db.prepare('DELETE FROM session_highlights_fts WHERE project_id = ?').run(fromId)
   return rows.length
 }
 
@@ -476,8 +475,6 @@ export function mergeProjectInTx(
   const mergeDup = db.prepare('UPDATE memories SET importance = ?, pinned = ?, retrieval_count = ?, updated_at = ? WHERE id = ?')
   const deleteMem = db.prepare('DELETE FROM memories WHERE id = ?')
   const moveMem = db.prepare('UPDATE memories SET project_id = ? WHERE id = ?')
-  const delMemFts = db.prepare('DELETE FROM memory_fts WHERE rowid = ?')
-  const insMemFts = db.prepare('INSERT INTO memory_fts (rowid, search_tokens, category, project_id) VALUES (?, ?, ?, ?)')
   const delEmbed = db.prepare('DELETE FROM memory_embeddings WHERE target_kind = ? AND target_id = ?')
   const delVecJob = db.prepare('DELETE FROM vector_index_jobs WHERE target_kind = ? AND target_id = ?')
 
@@ -496,7 +493,6 @@ export function mergeProjectInTx(
           now,
           dup.id,
         )
-        delMemFts.run(mem.id)
         delEmbed.run('memory', mem.id)
         delVecJob.run('memory', mem.id)
         deleteMem.run(mem.id)
@@ -505,14 +501,13 @@ export function mergeProjectInTx(
       }
     }
     moveMem.run(toId, mem.id)
-    delMemFts.run(mem.id)
-    if (mem.status === 'active') insMemFts.run(mem.id, mem.search_tokens, mem.category, toId)
     memoriesMoved += 1
   }
 
-  const episodesMoved = moveProjectTableWithFts(db, fromId, toId, 'session_episodes', 'episode_fts')
-  const highlightsMoved = moveProjectTableWithFts(db, fromId, toId, 'session_highlights', 'session_highlights_fts')
-  db.prepare('DELETE FROM memory_fts WHERE project_id = ?').run(fromId)
+  const episodesMoved = Number(
+    db.prepare('UPDATE session_episodes SET project_id = ? WHERE project_id = ?').run(toId, fromId).changes,
+  )
+  const highlightsMoved = moveHighlightsWithFts(db, fromId, toId)
 
   const sessionsMoved = Number(db.prepare('UPDATE session_memory_state SET project_id = ? WHERE project_id = ?').run(toId, fromId).changes)
   const turnsMoved = Number(db.prepare('UPDATE turn_queue SET project_id = ? WHERE project_id = ?').run(toId, fromId).changes)
@@ -602,8 +597,21 @@ export async function findNearDuplicateRecord(
 
   const embCfg = getConfig().embedding
   if (!embeddings.isConfigured(embCfg)) return null
-  const stored = embeddings.loadEmbeddingsForKind('memory', embCfg)
-  const embeddedPeers = peers.filter(p => stored.has(p.id))
+  const modelKey = providerModelKey(embCfg)
+  const initialSlab = embeddings.vectorIndex.getSlab('memory', modelKey, params.candidateVector?.length)
+  if (initialSlab.count === 0) return null
+
+  const mapPeersToSlots = (slab: typeof initialSlab): Array<{ readonly memory: MemoryRecord; readonly slot: number }> => {
+    const matched: Array<{ readonly memory: MemoryRecord; readonly slot: number }> = []
+    for (const peer of peers) {
+      const slot = slab.idToSlot.get(peer.id)
+      if (slot !== undefined) matched.push({ memory: peer, slot })
+    }
+    return matched
+  }
+
+  let activeSlab = initialSlab
+  let embeddedPeers = mapPeersToSlots(activeSlab)
   if (embeddedPeers.length === 0) return null
 
   const candidateVec =
@@ -612,11 +620,22 @@ export async function findNearDuplicateRecord(
     ?? null
   if (!candidateVec) return null
 
+  if (candidateVec.length !== activeSlab.dims) {
+    activeSlab = embeddings.vectorIndex.getSlab('memory', modelKey, candidateVec.length)
+    embeddedPeers = mapPeersToSlots(activeSlab)
+    if (embeddedPeers.length === 0) return null
+  }
+
+  const queryUnit = unitNormalizeVector(candidateVec)
+  const slots = new Int32Array(embeddedPeers.length)
+  for (let i = 0; i < embeddedPeers.length; i++) slots[i] = embeddedPeers[i]!.slot
+  const scores = activeSlab.scoreSlots(queryUnit, slots)
+
   let bestSem: { memory: MemoryRecord; similarity: number } | null = null
-  for (const peer of embeddedPeers) {
-    const sim = cosineSimilarity(candidateVec, stored.get(peer.id)!)
+  for (let i = 0; i < embeddedPeers.length; i++) {
+    const sim = scores[i]!
     if (sim >= DREAMER_SEMANTIC_DEDUP_THRESHOLD && (!bestSem || sim > bestSem.similarity)) {
-      bestSem = { memory: peer, similarity: sim }
+      bestSem = { memory: embeddedPeers[i]!.memory, similarity: sim }
     }
   }
   return bestSem ? { memory: bestSem.memory, similarity: Number(bestSem.similarity.toFixed(3)), matchKind: 'semantic' } : null

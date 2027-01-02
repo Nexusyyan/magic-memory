@@ -81,6 +81,7 @@ export const CONFIG_BOUNDS = {
   autoSearchMaxHints: { min: 1, max: 10, integer: true },
   autoSearchMinPromptChars: { min: 4, max: 200, integer: true },
   embeddingTimeoutMs: { min: 1_000, max: 120_000, integer: true },
+  embeddingOutputDimensionality: { min: 64, max: 3_072, integer: true },
   decisionTimeoutMs: { min: 300, max: 15_000, integer: true },
   decisionAutoSearchThreshold: { min: 0.05, max: 0.99, integer: false },
   llmTimeoutMs: { min: 5_000, max: 300_000, integer: true },
@@ -280,6 +281,16 @@ export function readConfigSnapshot(raw: Partial<MagicMemoryConfigInput> | Record
       apiKey: pickStr(embSrc, 'apiKey', DEFAULT_EMBEDDING.apiKey ?? ''),
       apiKeyEnv: pickStr(embSrc, 'apiKeyEnv', DEFAULT_EMBEDDING.apiKeyEnv),
       timeoutMs: clampNum(embSrc, 'timeoutMs', DEFAULT_EMBEDDING.timeoutMs, CONFIG_BOUNDS.embeddingTimeoutMs),
+      ...(typeof embSrc['outputDimensionality'] === 'number' && Number.isFinite(embSrc['outputDimensionality'])
+        ? {
+            outputDimensionality: clampNum(
+              embSrc,
+              'outputDimensionality',
+              768,
+              CONFIG_BOUNDS.embeddingOutputDimensionality,
+            ),
+          }
+        : {}),
     },
     decision: {
       mode: isDecisionMode(decSrc['mode']) ? decSrc['mode'] : DEFAULT_DECISION.mode,

@@ -129,9 +129,9 @@ describe('Schema v5 migration & atomic memory_revisions ledger', () => {
     raw.close()
 
     const engine = makeEngine(dbPath)
-    expect(LATEST_SUPPORTED_VERSION).toBe(7)
-    expect(engine.storage.schemaVersion).toBe(7)
-    expect(engine.storage.getCurrentSchemaVersion()).toBe(7)
+    expect(LATEST_SUPPORTED_VERSION).toBe(8)
+    expect(engine.storage.schemaVersion).toBe(8)
+    expect(engine.storage.getCurrentSchemaVersion()).toBe(8)
 
     const indexes = engine.storage.db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
@@ -250,15 +250,12 @@ describe('Schema v5 migration & atomic memory_revisions ledger', () => {
     expect(afterUpdate[0]!.nextPinned).toBe(true)
     expect(afterUpdate[0]!.reason).toBe('clarify isolation')
 
-    // 3. Archive persists reason and removes from FTS + marks vector delete
+    // 3. Archive persists reason and excludes memory from active search + marks vector delete
     engine.archiveMemory(memA.id, pid, 'superseded by newer policy', false, {
       actorKind: 'user',
       actorHarness: 'dsh',
     })
-    const ftsAfterArchive = engine.storage.db
-      .prepare('SELECT COUNT(*) AS cnt FROM memory_fts WHERE rowid = ?')
-      .get(memA.id) as { cnt: number }
-    expect(ftsAfterArchive.cnt).toBe(0)
+    expect(engine.getMemory(memA.id)?.status).toBe('archived')
     const afterArchive = engine.listMemoryRevisions(memA.id)
     expect(afterArchive[0]!.op).toBe('archive')
     expect(afterArchive[0]!.prevStatus).toBe('active')
@@ -368,7 +365,7 @@ describe('Schema v5 migration & atomic memory_revisions ledger', () => {
     engine.archiveMemory(m1.id, pid, 'accidental archive')
     const revArchive = engine.listMemoryRevisions(m1.id)[0]!
 
-    // Revert archive via target="before" brings memory back to active + FTS + upsert vector job
+    // Revert archive via target="before" brings memory back to active + search_tokens + upsert vector job
     const unarchived = engine.revertMemory({
       id: m1.id,
       revisionId: revArchive.id,
@@ -377,10 +374,10 @@ describe('Schema v5 migration & atomic memory_revisions ledger', () => {
     })
     expect(unarchived.status).toBe('active')
     expect(unarchived.content).toBe('Version two architecture note for daemon gateway.')
-    const ftsActive = engine.storage.db
-      .prepare('SELECT COUNT(*) AS cnt FROM memory_fts WHERE rowid = ?')
-      .get(m1.id) as { cnt: number }
-    expect(ftsActive.cnt).toBe(1)
+    const tokRow = engine.storage.db
+      .prepare('SELECT search_tokens FROM memories WHERE id = ?')
+      .get(m1.id) as { search_tokens?: string }
+    expect((tokRow.search_tokens ?? '').trim().length).toBeGreaterThan(0)
 
     // Revert to v1 via target="after"
     const rolledBack = engine.revertMemory({

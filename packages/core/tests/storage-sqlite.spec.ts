@@ -51,9 +51,9 @@ describe('MemoryDatabase (node:sqlite WAL, v2/v3 -> v6 lossless migration, readO
     const dbPath = join(dir, 'nested', 'memory.db')
     const storage = new MemoryDatabase(dbPath)
     try {
-      expect(LATEST_SUPPORTED_VERSION).toBe(7)
-      expect(storage.schemaVersion).toBe(7)
-      expect(storage.getCurrentSchemaVersion()).toBe(7)
+      expect(LATEST_SUPPORTED_VERSION).toBe(8)
+      expect(storage.schemaVersion).toBe(8)
+      expect(storage.getCurrentSchemaVersion()).toBe(8)
       expect(storage.getJournalMode().toLowerCase()).toBe('wal')
       expect(storage.getFileSizeBytes()).toBeGreaterThan(0)
       expect(storage.getDataRevision()).toBe(1)
@@ -71,10 +71,8 @@ describe('MemoryDatabase (node:sqlite WAL, v2/v3 -> v6 lossless migration, readO
           'memories',
           'memory_revisions',
           'memory_tombstones',
-          'memory_fts',
           'memory_embeddings',
           'session_episodes',
-          'episode_fts',
           'session_highlights',
           'session_highlights_fts',
           'session_memory_state',
@@ -95,6 +93,8 @@ describe('MemoryDatabase (node:sqlite WAL, v2/v3 -> v6 lossless migration, readO
         'batch_receipts',
         'meta_generation',
         'memory_mutation_log',
+        'memory_fts',
+        'episode_fts',
       ]) {
         expect(tables).not.toContain(retired)
       }
@@ -176,8 +176,8 @@ describe('MemoryDatabase (node:sqlite WAL, v2/v3 -> v6 lossless migration, readO
 
     const engine = new MemoryEngine({ dbPath })
     try {
-      expect(engine.storage.schemaVersion).toBe(7)
-      expect(engine.storage.getCurrentSchemaVersion()).toBe(7)
+      expect(engine.storage.schemaVersion).toBe(8)
+      expect(engine.storage.getCurrentSchemaVersion()).toBe(8)
       expect(engine.storage.getDataRevision()).toBeGreaterThanOrEqual(1)
       expect(engine.storage.getDbEpoch().length).toBeGreaterThan(0)
 
@@ -361,10 +361,10 @@ describe('MemoryDatabase (node:sqlite WAL, v2/v3 -> v6 lossless migration, readO
 
     const engine = new MemoryEngine({ dbPath })
     try {
-      expect(engine.storage.schemaVersion).toBe(7)
-      expect(engine.storage.getCurrentSchemaVersion()).toBe(7)
+      expect(engine.storage.schemaVersion).toBe(8)
+      expect(engine.storage.getCurrentSchemaVersion()).toBe(8)
 
-      // All 8 retired tables + idx_turn_queue_event are dropped, and v5/v6 tables exist
+      // All retired tables + idx_turn_queue_event are dropped, and v5/v6/v8 tables exist
       const tables = engine.storage.db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
         .all()
@@ -1056,8 +1056,10 @@ describe('MemoryEngine category-aware write importance defaults & Dreamer dedup 
         importance: 80,
       }).memory
 
-      // Introduce an FTS inconsistency and an expired lease directly
-      engine.storage.db.prepare('DELETE FROM memory_fts WHERE rowid = ?').run(mem.id)
+      // Introduce a search-index inconsistency (missing search_tokens + desynced session_highlights_fts) and an expired lease directly
+      engine.recordSessionHighlight('sess-doc-1', pid, 1, 'user', 'Doctor highlight entry verifying FTS sync.')
+      engine.storage.db.prepare('DELETE FROM session_highlights_fts').run()
+      engine.storage.db.prepare("UPDATE memories SET search_tokens = '' WHERE id = ?").run(mem.id)
       const past = Date.now() - 10_000
       engine.storage.db
         .prepare('INSERT INTO leases (lease_key, owner_id, owner_pid, expires_at, heartbeat_at) VALUES (?, ?, ?, ?, ?)')
@@ -1070,11 +1072,11 @@ describe('MemoryEngine category-aware write importance defaults & Dreamer dedup 
       expect(roDoc.ok).toBe(false)
       expect(roDoc.ftsConsistent).toBe(false)
       expect(roDoc.staleLeasesCleaned).toBe(0)
-      expect(roDoc.warnings.some(w => w.includes('memory_fts index mismatch'))).toBe(true)
+      expect(roDoc.warnings.some(w => w.includes('Search index mismatch'))).toBe(true)
       expect(roDoc.warnings.some(w => w.includes('stale lease'))).toBe(true)
       expect(engine.storage.getDataRevision()).toBe(revBefore)
       expect(
-        (engine.storage.db.prepare('SELECT COUNT(*) AS cnt FROM memory_fts').get() as { cnt: number }).cnt,
+        (engine.storage.db.prepare('SELECT COUNT(*) AS cnt FROM session_highlights_fts').get() as { cnt: number }).cnt,
       ).toBe(0)
 
       const statusRes = await executeCtxStatus(engine, { project_id: pid }, { defaultCwd: dir })
@@ -1092,7 +1094,7 @@ describe('MemoryEngine category-aware write importance defaults & Dreamer dedup 
         roEngine.dispose()
       }
 
-      // 3. Explicit repair=true (via MaintenanceService or RPC doctor) repairs FTS and cleans stale leases
+      // 3. Explicit repair=true (via MaintenanceService or RPC doctor) repairs search index and cleans stale leases
       const sig = new AbortController().signal
       const rpcRepaired = await dispatchMagicMemoryAction(engine, 'doctor', { repair: true }, sig)
       expect(rpcRepaired.ok).toBe(true)
@@ -1100,7 +1102,7 @@ describe('MemoryEngine category-aware write importance defaults & Dreamer dedup 
         const repairedDoc = rpcRepaired.value as { ok: boolean; ftsConsistent: boolean; staleLeasesCleaned: number; warnings: string[] }
         expect(repairedDoc.ftsConsistent).toBe(true)
         expect(repairedDoc.staleLeasesCleaned).toBe(1)
-        expect(repairedDoc.warnings.some(w => w.includes('Rebuilt memory_fts index'))).toBe(true)
+        expect(repairedDoc.warnings.some(w => w.includes('Rebuilt search index'))).toBe(true)
       }
 
       // 4. Subsequent read-only doctor check is completely clean
@@ -1108,6 +1110,9 @@ describe('MemoryEngine category-aware write importance defaults & Dreamer dedup 
       expect(cleanDoc.ok).toBe(true)
       expect(cleanDoc.ftsConsistent).toBe(true)
       expect(cleanDoc.warnings).toEqual([])
+      expect(
+        (engine.storage.db.prepare('SELECT COUNT(*) AS cnt FROM session_highlights_fts').get() as { cnt: number }).cnt,
+      ).toBe(1)
     } finally {
       engine.dispose()
     }

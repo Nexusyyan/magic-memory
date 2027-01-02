@@ -518,6 +518,8 @@ export interface MagicMemoryOverview {
   readonly globalProfileCount: number
   readonly pendingReviewCount: number
   readonly proposalCount: number
+  readonly needsReviewCount?: number
+  readonly conflictReviewCount?: number
   readonly episodeCount: number
   readonly embeddingProvider: EmbeddingProviderMode
   readonly embeddedMemoryCount: number
@@ -675,6 +677,8 @@ export interface EmbeddingConfig {
   apiKey?: string
   apiKeyEnv: string
   timeoutMs: number
+  /** Optional Matryoshka/truncated output dimensionality (e.g. 768). Omit to keep provider default. */
+  outputDimensionality?: number
 }
 
 export interface DecisionConfig {

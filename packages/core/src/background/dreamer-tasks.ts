@@ -80,7 +80,7 @@ export interface DreamTaskParams {
   readonly decisionLogPath?: string
   readonly shadowLogPath?: string
   readonly lease: LeaseHandle
-  readonly onBeforeLlmCall?: () => void
+  readonly onBeforeLlmCall?: () => void | Promise<void>
   readonly signal?: AbortSignal
 }
 
@@ -204,6 +204,16 @@ export function runHousekeep(
     // Preserve `failed` turns as a dead-letter queue for inspection/requeue; only prune expired `processed` rows.
     const turnsPruned = engine.turnQueue.pruneProcessedTurns(INTERNAL_CONFIG.turnQueueRetentionDays, now)
     const leasesCleaned = engine.leases.cleanupStaleLeases().cleaned
+    // Clean up expired hook replay markers outside the hot hook write path.
+    if (engine.storage.schemaVersion >= 6) {
+      try {
+        engine.storage.db
+          .prepare("DELETE FROM db_runtime_meta WHERE key LIKE 'hook_resp:%' AND updated_at < ?")
+          .run(now - 5 * 60_000)
+      } catch {
+        // Non-fatal cleanup
+      }
+    }
     const totalMutations = aged.cooled + aged.archivedToHistoric + highlightsPruned + turnsPruned + leasesCleaned
     return {
       episodesCooled: aged.cooled,
@@ -214,6 +224,10 @@ export function runHousekeep(
       totalMutations,
     }
   })
+
+  if (guarded.ok) {
+    engine.storage.runMaintenancePragmas()
+  }
 
   return guarded.ok ? { ok: true, stats: guarded.value } : { ok: false, reason: 'lease_lost' }
 }
@@ -538,7 +552,7 @@ async function runCurateTask(params: Omit<DreamTaskParams, 'taskName'>): Promise
     const route = await llmAdapter.resolveRoute({ provider: config.dreamer.provider, model: config.dreamer.model }, { projectId })
     if (!beforeLlmNotified) {
       beforeLlmNotified = true
-      params.onBeforeLlmCall?.()
+      await params.onBeforeLlmCall?.()
     }
     const scopeGuardLine = isGlobal
       ? 'This is the global USER_PROFILE memory pool. Preserve critical user preferences and safety redlines; only merge true duplicates or tighten verbose entries.'
@@ -964,7 +978,7 @@ async function runAuditTask(params: Omit<DreamTaskParams, 'taskName'>): Promise<
 
     if (!beforeLlmNotified) {
       beforeLlmNotified = true
-      params.onBeforeLlmCall?.()
+      await params.onBeforeLlmCall?.()
     }
 
     const outcome = await llmAdapter.complete({

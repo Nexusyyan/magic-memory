@@ -23,7 +23,7 @@ import { executeDreamTask } from './dreamer-tasks.js'
 const MAX_TASK_RETRIES = 3
 export const PRE_DREAMER_SNAPSHOT_TAG = 'pre-dreamer'
 export const PRE_DREAMER_SNAPSHOT_WINDOW_MS = 6 * 3_600_000
-export const PRE_DREAMER_SNAPSHOT_MAX_KEEP = 20
+export const PRE_DREAMER_SNAPSHOT_MAX_KEEP = 4
 
 export interface DreamerLogger {
   warn?(message: string, ...args: unknown[]): void
@@ -154,7 +154,7 @@ export class DreamerScheduler {
     return row.next_due_at === null || row.next_due_at <= Date.now()
   }
 
-  private ensurePreDreamerSnapshot(): void {
+  private async ensurePreDreamerSnapshot(signal?: AbortSignal): Promise<void> {
     if (this.engine.storage.path === ':memory:' || this.engine.storage.readOnly || !this.engine.snapshots.snapshotsDir) {
       return
     }
@@ -166,7 +166,7 @@ export class DreamerScheduler {
           && now - snap.createdAt < PRE_DREAMER_SNAPSHOT_WINDOW_MS,
       )
       if (!hasRecent) {
-        this.engine.snapshots.createSnapshot(PRE_DREAMER_SNAPSHOT_TAG, PRE_DREAMER_SNAPSHOT_MAX_KEEP)
+        await this.engine.snapshots.createSnapshotAsync(PRE_DREAMER_SNAPSHOT_TAG, PRE_DREAMER_SNAPSHOT_MAX_KEEP, signal)
       }
     } catch (err) {
       this.logger?.warn?.('[magic-memory] pre-dreamer snapshot failed:', err)
@@ -208,7 +208,7 @@ export class DreamerScheduler {
         trigger,
         lease,
         onBeforeLlmCall: taskName === 'curate' || taskName === 'audit'
-          ? () => this.ensurePreDreamerSnapshot()
+          ? () => this.ensurePreDreamerSnapshot(combinedSignal)
           : undefined,
         signal: combinedSignal,
       })

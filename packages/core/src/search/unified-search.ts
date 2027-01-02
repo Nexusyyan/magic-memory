@@ -21,7 +21,7 @@ import {
   type UnifiedSearchResponse,
   type VerificationState,
 } from '../shared/types.js'
-import type { MemoryDatabase } from '../storage/database.js'
+import type { MemoryDatabase, RevisionSnapshot } from '../storage/database.js'
 import {
   cosineSimilarity,
   providerModelKey,
@@ -518,13 +518,16 @@ export class UnifiedSearchEngine {
         ? this.embeddings.embedItems([{ text: req.query }], config.embedding, { purpose: 'query', signal })
         : null
 
+    const revSnap = this.storage.getRevisionSnapshot()
+    const memStamp = this.storage.formatScopedRevisionStamp('memories', revSnap)
+    const epStamp = this.storage.formatScopedRevisionStamp('episodes', revSnap)
     const queryTermCount = Math.max(1, queryTerms.length)
     const projectNames = searchAllProjects ? this.loadProjectDisplayNames() : null
     const queryNgrams = hasQuery ? extractCharNgrams(req.query) : new Set<string>()
     const queryNgramScorer = hasQuery ? compileQueryNgramMatcher(queryNgrams) : null
-    const idfProfile = hasQuery ? this.buildQueryIdfProfile(normalizedQueryTerms, searchAllProjects, req.projectId) : null
-    const memCorpus = sources.has('memory') ? this.getMemoryCorpus() : null
-    const epCorpus = sources.has('episode') ? this.getEpisodeCorpus() : null
+    const idfProfile = hasQuery ? this.buildQueryIdfProfile(normalizedQueryTerms, searchAllProjects, req.projectId, memStamp) : null
+    const memCorpus = sources.has('memory') ? this.getMemoryCorpus(memStamp) : null
+    const epCorpus = sources.has('episode') ? this.getEpisodeCorpus(epStamp) : null
     const memAllowedProjects = !searchAllProjects ? new Set<string>([req.projectId, GLOBAL_PROJECT_ID]) : null
     const epAllowedProjects = !searchAllProjects ? new Set<string>([req.projectId]) : null
     const precomputedMemBm25 = memCorpus && hasQuery
@@ -535,12 +538,15 @@ export class UnifiedSearchEngine {
       : null
 
     let queryVector: Float32Array | null = null
+    let slabRevSnap: RevisionSnapshot = revSnap
     if (embedPromise) {
       const vecs = await embedPromise
       queryVector = vecs?.[0] ?? null
+      // Re-read only if awaiting remote network I/O could have spanned concurrent writes
+      if (queryVector) slabRevSnap = this.storage.getRevisionSnapshot()
     }
     const vecBundle = queryVector
-      ? this.prepareVectorScores(queryVector, sources, config, searchAllProjects, req.projectId)
+      ? this.prepareVectorScores(queryVector, sources, config, searchAllProjects, req.projectId, slabRevSnap)
       : null
 
     const ctx: SearchContext = {
@@ -619,7 +625,7 @@ export class UnifiedSearchEngine {
       const memIds = topHits.filter(h => h.source === 'memory').map(h => h.id)
       if (memIds.length > 0) {
         this.storage.transaction(() => {
-          const stmt = this.storage.db.prepare('UPDATE memories SET retrieval_count = retrieval_count + 1 WHERE id = ?')
+          const stmt = this.storage.prepareCached('UPDATE memories SET retrieval_count = retrieval_count + 1 WHERE id = ?')
           for (const id of memIds) stmt.run(id)
         })
       }
@@ -634,6 +640,7 @@ export class UnifiedSearchEngine {
     config: ResolvedConfig,
     searchAllProjects: boolean,
     projectId: string,
+    revSnap: RevisionSnapshot,
   ): {
     memSlab: VectorSlab | null
     memory: SourceVectorScores | null
@@ -641,9 +648,16 @@ export class UnifiedSearchEngine {
   } {
     const modelKey = providerModelKey(config.embedding)
     const queryUnit = unitNormalizeVector(queryVector)
+    const expectedDims = queryUnit.length
+    const memSlabStamp = this.storage.formatScopedRevisionStamp('memory-slab', revSnap)
+    const epSlabStamp = this.storage.formatScopedRevisionStamp('episode-slab', revSnap)
 
-    const memSlab = sources.has('memory') ? this.embeddings.vectorIndex.getSlab('memory', modelKey) : null
-    const epSlab = sources.has('episode') ? this.embeddings.vectorIndex.getSlab('episode', modelKey) : null
+    const memSlab = sources.has('memory')
+      ? this.embeddings.vectorIndex.getSlab('memory', modelKey, expectedDims, memSlabStamp)
+      : null
+    const epSlab = sources.has('episode')
+      ? this.embeddings.vectorIndex.getSlab('episode', modelKey, expectedDims, epSlabStamp)
+      : null
 
     const memScopedSlots = !searchAllProjects && memSlab
       ? memSlab.collectSlotsForProjects([projectId, GLOBAL_PROJECT_ID])
@@ -677,7 +691,7 @@ export class UnifiedSearchEngine {
     let extraMemScores: Float32Array | null = null
     const baseLen = (memScored?.scores.length ?? 0) + (epScored?.scores.length ?? 0)
     if (baseLen < MIN_ADAPTIVE_VECTOR_CORPUS && !memSlab) {
-      const fallbackSlab = this.embeddings.vectorIndex.getSlab('memory', modelKey)
+      const fallbackSlab = this.embeddings.vectorIndex.getSlab('memory', modelKey, expectedDims, memSlabStamp)
       if (fallbackSlab.count > 0) extraMemScores = fallbackSlab.scoreAll(queryUnit)
     }
 
@@ -749,8 +763,8 @@ export class UnifiedSearchEngine {
     return { memSlab, memory: finalize(memScored), episode: finalize(epScored) }
   }
 
-  private getOrBuildProjectIdf(projectId: string): ProjectIdfCacheEntry | null {
-    const stamp = this.storage.getDataRevisionStamp()
+  private getOrBuildProjectIdf(projectId: string, precomputedStamp?: string): ProjectIdfCacheEntry | null {
+    const stamp = precomputedStamp ?? this.storage.getScopedRevisionStamp('memories')
     const cached = this.idfCache.get(projectId)
     if (cached && cached.stamp === stamp) {
       return cached.totalActive >= MIN_PROJECT_DOCS_FOR_IDF ? cached : null
@@ -804,9 +818,14 @@ export class UnifiedSearchEngine {
     this.idfCache.set(projectId, entry)
   }
 
-  private buildQueryIdfProfile(terms: readonly string[], searchAll: boolean, projectId: string): QueryIdfProfile | null {
+  private buildQueryIdfProfile(
+    terms: readonly string[],
+    searchAll: boolean,
+    projectId: string,
+    precomputedStamp?: string,
+  ): QueryIdfProfile | null {
     if (searchAll || projectId === GLOBAL_PROJECT_ID || terms.length === 0) return null
-    const idfIndex = this.getOrBuildProjectIdf(projectId)
+    const idfIndex = this.getOrBuildProjectIdf(projectId, precomputedStamp)
     if (!idfIndex) return null
 
     const termIdfs = new Map<string, number>()
@@ -823,7 +842,7 @@ export class UnifiedSearchEngine {
   }
 
   private runFtsQueryRaw(
-    ftsTable: 'memory_fts' | 'episode_fts' | 'session_highlights_fts',
+    ftsTable: 'session_highlights_fts',
     ftsExpr: string | null,
     queryTermCount: number,
     projectId: string,
@@ -843,7 +862,7 @@ export class UnifiedSearchEngine {
   }
 
   private runFtsQuery(
-    ftsTable: 'memory_fts' | 'episode_fts' | 'session_highlights_fts',
+    ftsTable: 'session_highlights_fts',
     ctx: SearchContext,
     limit: number,
     scopeByProject: boolean,
@@ -929,8 +948,8 @@ export class UnifiedSearchEngine {
     return map
   }
 
-  private getMemoryCorpus(): MemoryCorpusSnapshot {
-    const stamp = this.storage.getDataRevisionStamp()
+  private getMemoryCorpus(precomputedStamp?: string): MemoryCorpusSnapshot {
+    const stamp = precomputedStamp ?? this.storage.getScopedRevisionStamp('memories')
     const cached = this.memCorpusCache
     if (cached && cached.stamp === stamp) return cached
 
@@ -971,8 +990,8 @@ export class UnifiedSearchEngine {
     return next
   }
 
-  private getEpisodeCorpus(): EpisodeCorpusSnapshot {
-    const stamp = this.storage.getDataRevisionStamp()
+  private getEpisodeCorpus(precomputedStamp?: string): EpisodeCorpusSnapshot {
+    const stamp = precomputedStamp ?? this.storage.getScopedRevisionStamp('episodes')
     const cached = this.epCorpusCache
     if (cached && cached.stamp === stamp) return cached
 
@@ -1295,9 +1314,9 @@ export class UnifiedSearchEngine {
     ctx: SearchContext,
     vectors: SourceVectorScores | null,
     spec: {
-      readonly source: 'episode' | 'session'
-      readonly ftsTable: 'episode_fts' | 'session_highlights_fts'
-      readonly table: 'session_episodes' | 'session_highlights'
+      readonly source: 'session'
+      readonly ftsTable: 'session_highlights_fts'
+      readonly table: 'session_highlights'
       readonly cols: string
       readonly orderBy: string
       readonly ftsLimit: number

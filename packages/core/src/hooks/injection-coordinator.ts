@@ -200,7 +200,7 @@ export function buildAndCommitBaseline(engine: MemoryEngine, params: BaselineCom
     renderedBaselineCacheByEngine.set(engine, engineCache)
   }
 
-  const stamp = engine.storage.getDataRevisionStamp()
+  const stamp = engine.storage.getScopedRevisionStamp('memories')
   const cached = engineCache.get(cacheKey)
   let rendered: RenderedBaselinePayload | null
   let maxMemoryId: number

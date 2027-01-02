@@ -244,9 +244,11 @@ function mergeStagedSourceIntoTarget(targetDb, stagedSourcePath) {
         const insertMemStmt = targetDb.prepare(
           `INSERT INTO main.memories (${memCols.join(', ')}) VALUES (${placeholders})`,
         )
-        const insertFtsStmt = targetDb.prepare(
-          'INSERT INTO main.memory_fts (rowid, search_tokens, category, project_id) VALUES (?, ?, ?, ?)',
-        )
+        const insertFtsStmt = tableExistsInSchema(targetDb, 'main', 'memory_fts')
+          ? targetDb.prepare(
+              'INSERT INTO main.memory_fts (rowid, search_tokens, category, project_id) VALUES (?, ?, ?, ?)',
+            )
+          : null
         const hasConflictCol = memCols.includes('conflict_with_id')
         const hasSupersededCol = memCols.includes('superseded_by_id')
 
@@ -265,7 +267,7 @@ function mergeStagedSourceIntoTarget(targetDb, stagedSourcePath) {
           })
           const ins = insertMemStmt.run(...values)
           const newId = Number(ins.lastInsertRowid)
-          if (row.status === 'active') {
+          if (row.status === 'active' && insertFtsStmt) {
             insertFtsStmt.run(newId, row.search_tokens ?? '', row.category, row.project_id)
           }
           memoryIdMap.set(row.id, newId)
@@ -335,9 +337,11 @@ function mergeStagedSourceIntoTarget(targetDb, stagedSourcePath) {
         const insertEpStmt = targetDb.prepare(
           `INSERT INTO main.session_episodes (${epCols.join(', ')}) VALUES (${placeholders})`,
         )
-        const insertEpFtsStmt = targetDb.prepare(
-          'INSERT INTO main.episode_fts (rowid, search_tokens, project_id) VALUES (?, ?, ?)',
-        )
+        const insertEpFtsStmt = tableExistsInSchema(targetDb, 'main', 'episode_fts')
+          ? targetDb.prepare(
+              'INSERT INTO main.episode_fts (rowid, search_tokens, project_id) VALUES (?, ?, ?)',
+            )
+          : null
         const srcEps = targetDb.prepare('SELECT * FROM src.session_episodes ORDER BY id ASC').all()
         for (const row of srcEps) {
           const existing = findEpStmt.get(row.session_id, row.project_id, row.start_seq, row.end_seq, row.title)
@@ -348,7 +352,9 @@ function mergeStagedSourceIntoTarget(targetDb, stagedSourcePath) {
           }
           const ins = insertEpStmt.run(...epCols.map(col => row[col]))
           const newId = Number(ins.lastInsertRowid)
-          insertEpFtsStmt.run(newId, row.search_tokens ?? '', row.project_id)
+          if (insertEpFtsStmt) {
+            insertEpFtsStmt.run(newId, row.search_tokens ?? '', row.project_id)
+          }
           episodeIdMap.set(row.id, newId)
           insertedEpisodeSrcIds.add(row.id)
           stats.episodesInserted += 1

@@ -273,13 +273,17 @@ export class MemoryStore {
       memoriesMoved: 0, memoriesDeduplicated: 0, episodesMoved: 0, highlightsMoved: 0, sessionsMoved: 0, turnsMoved: 0,
     }
     if (fromId === toId) return empty
-    return this.storage.transaction(() => {
+    const result = this.storage.transaction(() => {
       const fromProj = this.getProject(fromId)
       if (!fromProj) return empty
       return mergeProjectInTx(this.storage.db, fromId, toId, fromProj, this.getProject(toId), () => {
         this.upsertProject(toId, fromProj.displayName, fromProj.canonicalRoot)
       })
     })
+    if (result.merged) {
+      this.deps.embeddings.vectorIndex.invalidate()
+    }
+    return result
   }
 
   // --- Memories CRUD & Unified Near-Duplicate Check -------------------------
@@ -431,7 +435,6 @@ export class MemoryStore {
         now, now,
       )
       const memoryId = Number(res.lastInsertRowid)
-      this.syncMemoryFts(memoryId, targetProjectId, category, searchTokens, 'active')
       this.deps.embeddings.enqueueVectorJob('memory', memoryId, contentHash, 'upsert', now)
       recordMemoryRevisionInTx(this.storage.db, {
         memoryId,
@@ -607,7 +610,7 @@ export class MemoryStore {
   }
 
   getBaselineMemories(projectId: string): { userProfile: MemoryRecord[]; projectMemories: MemoryRecord[]; maxMemoryId: number } {
-    const stamp = this.storage.getDataRevisionStamp()
+    const stamp = this.storage.getScopedRevisionStamp('memories')
     const cached = this.baselineCache.get(projectId)
     if (cached && cached.stamp === stamp) {
       return cached.result
@@ -732,7 +735,6 @@ export class MemoryStore {
             now, existing.id,
           )
       }
-      this.syncMemoryFts(existing.id, existing.projectId, nextCategory, nextTokens, existing.status)
       if (contentChanged && existing.status === 'active') {
         this.deps.embeddings.enqueueVectorJob('memory', existing.id, nextHash, 'upsert', now)
       }
@@ -791,7 +793,6 @@ export class MemoryStore {
            WHERE id = ?`,
         )
         .run(now, id)
-      this.syncMemoryFts(id, existing.projectId, existing.category, '', 'archived')
       this.deps.embeddings.enqueueVectorJob('memory', id, existing.contentHash, 'delete', now)
       this.recordTombstoneInTx(existing.projectId, existing.category, existing.contentHash, existing.content, reason, now, 'archive', null)
       recordMemoryRevisionInTx(this.storage.db, {
@@ -828,7 +829,6 @@ export class MemoryStore {
         .prepare("UPDATE memories SET status = 'active', superseded_by_id = NULL, search_tokens = ?, updated_at = ? WHERE id = ?")
         .run(tokens, now, id)
       this.clearTombstoneInTx(existing.projectId, existing.category, existing.contentHash)
-      this.syncMemoryFts(id, existing.projectId, existing.category, tokens, 'active')
       this.deps.embeddings.enqueueVectorJob('memory', id, existing.contentHash, 'upsert', now)
       recordMemoryRevisionInTx(this.storage.db, {
         memoryId: id,
@@ -922,7 +922,6 @@ export class MemoryStore {
              WHERE id = ?`,
           )
           .run(target.id, now, src.id)
-        this.syncMemoryFts(src.id, src.projectId, src.category, '', 'superseded')
         this.deps.embeddings.enqueueVectorJob('memory', src.id, src.contentHash, 'delete', now)
         const srcReason = callerReason
           ? `${callerReason} (superseded by #${target.id})`
@@ -970,7 +969,6 @@ export class MemoryStore {
           nextApprovalState, nextApprovedAt, nextApprovedBy,
           now, target.id,
         )
-      this.syncMemoryFts(target.id, target.projectId, target.category, nextTokens, target.status)
       this.deps.embeddings.enqueueVectorJob('memory', target.id, nextHash, 'upsert', now)
       recordMemoryRevisionInTx(this.storage.db, {
         memoryId: target.id,
@@ -1084,7 +1082,6 @@ export class MemoryStore {
           now,
           existing.id,
         )
-      this.syncMemoryFts(existing.id, existing.projectId, nextCategory, nextTokens, nextStatus)
       if (nextStatus === 'active') {
         this.clearTombstoneInTx(existing.projectId, nextCategory, nextHash)
       }
@@ -1138,7 +1135,6 @@ export class MemoryStore {
         .prepare("UPDATE memories SET status = 'active', superseded_by_id = NULL, search_tokens = ?, updated_at = ? WHERE id = ?")
         .run(tokens, now, existing.id)
       this.clearTombstoneInTx(existing.projectId, existing.category, existing.contentHash)
-      this.syncMemoryFts(existing.id, existing.projectId, existing.category, tokens, 'active')
       this.deps.embeddings.enqueueVectorJob('memory', existing.id, existing.contentHash, 'upsert', now)
       recordMemoryRevisionInTx(this.storage.db, {
         memoryId: existing.id,
@@ -1204,7 +1200,6 @@ export class MemoryStore {
              WHERE id = ?`,
           )
           .run(now, target.id)
-        this.syncMemoryFts(target.id, target.projectId, target.category, '', 'archived')
         this.deps.embeddings.enqueueVectorJob('memory', target.id, target.contentHash, 'delete', now)
         const { actor, reason } = actorFor(fallbackReason)
         this.recordTombstoneInTx(target.projectId, target.category, target.contentHash, target.content, reason, now)
@@ -1239,7 +1234,6 @@ export class MemoryStore {
           )
           .run(now, tokens, now, target.id)
         this.clearTombstoneInTx(target.projectId, target.category, target.contentHash)
-        this.syncMemoryFts(target.id, target.projectId, target.category, tokens, 'active')
         if (reactivating) {
           this.deps.embeddings.enqueueVectorJob('memory', target.id, target.contentHash, 'upsert', now)
         }
@@ -1341,9 +1335,6 @@ export class MemoryStore {
                WHERE id = ?`,
             )
             .run(now, now, current.id)
-          if (current.status === 'active') {
-            this.syncMemoryFts(current.id, current.projectId, current.category, tokens, 'active')
-          }
           const { actor, reason } = actorFor(
             counterpart
               ? `resolved conflict (mark_verified): verified #${current.id} and cleared link to #${counterpart.id}`
@@ -1467,7 +1458,6 @@ export class MemoryStore {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(input.sessionId, input.projectId, sourceHarness, status, input.startSeq, input.endSeq, episodeType, importance, title, summary, JSON.stringify(decisions), tokens, now)
       const id = Number(res.lastInsertRowid)
-      this.storage.db.prepare('INSERT INTO episode_fts (rowid, search_tokens, project_id) VALUES (?, ?, ?)').run(id, tokens, input.projectId)
       this.deps.embeddings.enqueueVectorJob('episode', id, computeContentHash(summary), 'upsert', now)
       return { id, sessionId: input.sessionId, projectId: input.projectId, sourceHarness, status, startSeq: input.startSeq, endSeq: input.endSeq, episodeType, importance, title, summary, keyDecisions: [...decisions], createdAt: now }
     })
@@ -1603,7 +1593,6 @@ export class MemoryStore {
            WHERE id = ?`,
         )
         .run(supersededById, now, existing.id)
-      this.syncMemoryFts(existing.id, existing.projectId, existing.category, '', 'superseded')
       this.deps.embeddings.enqueueVectorJob('memory', existing.id, existing.contentHash, 'delete', now)
       recordMemoryRevisionInTx(this.storage.db, {
         memoryId: existing.id,
@@ -1709,9 +1698,6 @@ export class MemoryStore {
             nextImportance, nextPinned ? 1 : 0,
             now, now, existing.id,
           )
-        if (contentChanged || nextCategory !== existing.category) {
-          this.syncMemoryFts(existing.id, existing.projectId, nextCategory, nextTokens, 'active')
-        }
         if (contentChanged) {
           this.deps.embeddings.enqueueVectorJob('memory', existing.id, nextHash, 'upsert', now)
         }
@@ -1834,7 +1820,6 @@ export class MemoryStore {
              WHERE id = ?`,
           )
           .run(now, existing.id)
-        this.syncMemoryFts(existing.id, existing.projectId, existing.category, '', 'archived')
         this.deps.embeddings.enqueueVectorJob('memory', existing.id, existing.contentHash, 'delete', now)
         this.recordTombstoneInTx(
           existing.projectId,
@@ -1961,7 +1946,6 @@ export class MemoryStore {
              WHERE id = ?`,
           )
           .run(nextContent, nextHash, nextTokens, now, now, existing.id)
-        this.syncMemoryFts(existing.id, existing.projectId, existing.category, nextTokens, existing.status)
         if (existing.status === 'active') {
           this.deps.embeddings.enqueueVectorJob('memory', existing.id, nextHash, 'upsert', now)
           scheduleEmbed = true
@@ -1990,7 +1974,6 @@ export class MemoryStore {
              WHERE id = ?`,
           )
           .run(now, existing.id)
-        this.syncMemoryFts(existing.id, existing.projectId, existing.category, '', 'archived')
         this.deps.embeddings.enqueueVectorJob('memory', existing.id, existing.contentHash, 'delete', now)
         this.recordTombstoneInTx(existing.projectId, existing.category, existing.contentHash, existing.content, archiveReason, now, 'archive', null)
         recordMemoryRevisionInTx(this.storage.db, {
@@ -2342,13 +2325,6 @@ export class MemoryStore {
       .get(projectId, category, contentHash, excludeId) as { id?: number } | undefined
     if (dup?.id !== undefined) {
       throw new Error(`Duplicate active memory #${dup.id} already exists with identical content in ${category}`)
-    }
-  }
-
-  private syncMemoryFts(id: number, projectId: string, category: string, searchTokens: string, status: MemoryStatus): void {
-    this.storage.db.prepare('DELETE FROM memory_fts WHERE rowid = ?').run(id)
-    if (status === 'active') {
-      this.storage.db.prepare('INSERT INTO memory_fts (rowid, search_tokens, category, project_id) VALUES (?, ?, ?, ?)').run(id, searchTokens, category, projectId)
     }
   }
 

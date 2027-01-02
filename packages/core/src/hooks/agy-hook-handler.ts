@@ -172,11 +172,34 @@ interface CachedHookResponseEntry {
  * replays or falls back to standalone Node, while preserving KV-cache defer whenever
  * `invocationNum`/`executionNum`/`initialNumSteps` advances in a tool-call loop.
  */
+type HookCacheLookupResult =
+  | { readonly status: 'hit'; readonly output: AgyHookOutput }
+  | { readonly status: 'marker_mismatch' }
+  | { readonly status: 'miss' }
+
 export class HookResponseCache {
   private readonly entries = new Map<string, CachedHookResponseEntry>()
 
   static makeKey(sessionId: string, hookEvent: string, promptHash: string): string {
     return `${sessionId}\0${hookEvent}\0${promptHash}`
+  }
+
+  lookup(
+    sessionId: string,
+    hookEvent: string,
+    promptHash: string,
+    invocationMarker: string,
+    now: number = Date.now(),
+  ): HookCacheLookupResult {
+    const key = HookResponseCache.makeKey(sessionId, hookEvent, promptHash)
+    const entry = this.entries.get(key)
+    if (!entry) return { status: 'miss' }
+    if (entry.expiresAt <= now) {
+      this.entries.delete(key)
+      return { status: 'miss' }
+    }
+    if (entry.invocationMarker !== invocationMarker) return { status: 'marker_mismatch' }
+    return { status: 'hit', output: entry.output }
   }
 
   get(
@@ -186,15 +209,8 @@ export class HookResponseCache {
     invocationMarker: string,
     now: number = Date.now(),
   ): AgyHookOutput | null {
-    const key = HookResponseCache.makeKey(sessionId, hookEvent, promptHash)
-    const entry = this.entries.get(key)
-    if (!entry) return null
-    if (entry.expiresAt <= now) {
-      this.entries.delete(key)
-      return null
-    }
-    if (entry.invocationMarker !== invocationMarker) return null
-    return entry.output
+    const res = this.lookup(sessionId, hookEvent, promptHash, invocationMarker, now)
+    return res.status === 'hit' ? res.output : null
   }
 
   set(
@@ -253,11 +269,14 @@ function readCachedHookResponse(
   promptHash: string,
   invocationMarker: string,
   now: number,
+  allowDbLookup = true,
 ): AgyHookOutput | null {
-  const memHit = cache.get(sessionId, hookEvent, promptHash, invocationMarker, now)
-  if (memHit) return memHit
-
-  if (engine.storage.schemaVersion < 6) return null
+  const memRes = cache.lookup(sessionId, hookEvent, promptHash, invocationMarker, now)
+  if (memRes.status === 'hit') return memRes.output
+  // Entry is known in-process under a prior invocationMarker (tool-call loop step):
+  // skip SQLite lookup completely to keep steady-state defers zero-SQL.
+  if (memRes.status === 'marker_mismatch') return null
+  if (!allowDbLookup || engine.storage.schemaVersion < 6) return null
   try {
     const metaKey = dbHookResponseMetaKey(sessionId, hookEvent, promptHash)
     const row = engine.storage
@@ -268,14 +287,14 @@ function readCachedHookResponse(
     if (
       typeof parsed.expiresAt !== 'number'
       || parsed.expiresAt <= now
-      || parsed.invocationMarker !== invocationMarker
       || !parsed.output
       || typeof parsed.output !== 'object'
+      || typeof parsed.invocationMarker !== 'string'
     ) {
       return null
     }
-    cache.set(sessionId, hookEvent, promptHash, invocationMarker, parsed.output, parsed.expiresAt - now, now)
-    return parsed.output
+    cache.set(sessionId, hookEvent, promptHash, parsed.invocationMarker, parsed.output, parsed.expiresAt - now, now)
+    return parsed.invocationMarker === invocationMarker ? parsed.output : null
   } catch {
     return null
   }
@@ -303,18 +322,16 @@ function writeCachedHookResponse(
       invocationMarker,
       expiresAt: now + effectiveTtl,
     })
-    engine.storage.transaction(() => {
-      engine.storage.db
-        .prepare(
-          `INSERT INTO db_runtime_meta (key, value, updated_at)
-           VALUES (?, ?, ?)
-           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-        )
-        .run(metaKey, serialized, now)
-      engine.storage.db
-        .prepare("DELETE FROM db_runtime_meta WHERE key LIKE 'hook_resp:%' AND updated_at < ?")
-        .run(now - Math.max(effectiveTtl, HOOK_RESPONSE_CACHE_TTL_MS))
-    })
+    // Uses a single cached upsert statement; when invoked inside an active session-state
+    // transaction this adds zero extra BEGIN/COMMIT round-trips, and expired rows are
+    // pruned offline in Dreamer housekeep instead of running LIKE scans on the hook hot path.
+    engine.storage
+      .prepareCached(
+        `INSERT INTO db_runtime_meta (key, value, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .run(metaKey, serialized, now)
   } catch {
     // Fail-open: in-memory cache still preserves idempotency
   }
@@ -473,6 +490,7 @@ export async function handleAgyHookEvent(
     if (eventName === 'SessionStart') {
       const cleanedStartInput = cleanUserInput(payload.lastUserInput ?? '')
       const startPromptHash = cleanedStartInput.length > 0 ? sha256Hex(cleanedStartInput) : 'empty'
+      const existingStartState = engine.getSessionState(sessionId)
       const cachedStart = readCachedHookResponse(
         engine,
         responseCache,
@@ -481,6 +499,7 @@ export async function handleAgyHookEvent(
         startPromptHash,
         invocationMarker,
         now,
+        existingStartState?.baselineInjectedAt != null,
       )
       if (cachedStart) return cachedStart
 
@@ -514,30 +533,32 @@ export async function handleAgyHookEvent(
         return {}
       }
 
-      const baseline = buildAndCommitBaseline(engine, {
-        sessionId,
-        projectId: project.projectId,
-        displayName: project.displayName,
-        sourceHarness: 'agy',
-        isSubagent,
-        isContainerDir: project.isContainerDir,
-        isGlobalOnly: project.isGlobalOnly,
-        lastTranscriptLine: currentLineCount,
-        incTotalSteps: 1,
+      return engine.storage.transaction(() => {
+        const baseline = buildAndCommitBaseline(engine, {
+          sessionId,
+          projectId: project.projectId,
+          displayName: project.displayName,
+          sourceHarness: 'agy',
+          isSubagent,
+          isContainerDir: project.isContainerDir,
+          isGlobalOnly: project.isGlobalOnly,
+          lastTranscriptLine: currentLineCount,
+          incTotalSteps: 1,
+        })
+        const output: AgyHookOutput = baseline.rendered ? { injectSteps: [toInjectStep(baseline.rendered.text)] } : {}
+        writeCachedHookResponse(
+          engine,
+          responseCache,
+          sessionId,
+          'SessionStart',
+          startPromptHash,
+          invocationMarker,
+          output,
+          responseCacheTtlMs,
+          now,
+        )
+        return output
       })
-      const output: AgyHookOutput = baseline.rendered ? { injectSteps: [toInjectStep(baseline.rendered.text)] } : {}
-      writeCachedHookResponse(
-        engine,
-        responseCache,
-        sessionId,
-        'SessionStart',
-        startPromptHash,
-        invocationMarker,
-        output,
-        responseCacheTtlMs,
-        now,
-      )
-      return output
     }
 
     // -- 2. PreInvocation -----------------------------------------------------
@@ -649,25 +670,27 @@ export async function handleAgyHookEvent(
           telemetryBuffer.recordDefer(sessionId, project.projectId, isSubagent)
           return {}
         }
-        engine.updateSessionState(sessionId, project.projectId, isSubagent, {
-          sourceHarness: 'agy',
-          incTotalSteps: 1,
-          incDeferSteps: injectSteps.length === 0 ? 1 : 0,
-        })
         const output: AgyHookOutput = injectSteps.length > 0 ? { injectSteps } : {}
-        if (inputHash && injectSteps.length > 0) {
-          writeCachedHookResponse(
-            engine,
-            responseCache,
-            sessionId,
-            'PreInvocation',
-            inputHash,
-            invocationMarker,
-            output,
-            responseCacheTtlMs,
-            now,
-          )
-        }
+        engine.storage.transaction(() => {
+          engine.updateSessionState(sessionId, project.projectId, isSubagent, {
+            sourceHarness: 'agy',
+            incTotalSteps: 1,
+            incDeferSteps: injectSteps.length === 0 ? 1 : 0,
+          })
+          if (inputHash && injectSteps.length > 0) {
+            writeCachedHookResponse(
+              engine,
+              responseCache,
+              sessionId,
+              'PreInvocation',
+              inputHash,
+              invocationMarker,
+              output,
+              responseCacheTtlMs,
+              now,
+            )
+          }
+        })
         return output
       }
 
@@ -698,24 +721,26 @@ export async function handleAgyHookEvent(
       }
       if (recall) injectSteps.push(toInjectStep(recall.hint.text))
 
-      engine.updateSessionState(sessionId, project.projectId, isSubagent, {
-        sourceHarness: 'agy',
-        lastUserInputHash: inputHash,
-        incTotalSteps: 1,
-        incDeferSteps: injectSteps.length === 0 ? 1 : 0,
-      })
       const output: AgyHookOutput = injectSteps.length > 0 ? { injectSteps } : {}
-      writeCachedHookResponse(
-        engine,
-        responseCache,
-        sessionId,
-        'PreInvocation',
-        inputHash,
-        invocationMarker,
-        output,
-        responseCacheTtlMs,
-        now,
-      )
+      engine.storage.transaction(() => {
+        engine.updateSessionState(sessionId, project.projectId, isSubagent, {
+          sourceHarness: 'agy',
+          lastUserInputHash: inputHash,
+          incTotalSteps: 1,
+          incDeferSteps: injectSteps.length === 0 ? 1 : 0,
+        })
+        writeCachedHookResponse(
+          engine,
+          responseCache,
+          sessionId,
+          'PreInvocation',
+          inputHash,
+          invocationMarker,
+          output,
+          responseCacheTtlMs,
+          now,
+        )
+      })
       return output
     }
 
